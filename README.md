@@ -1,0 +1,40 @@
+# WireGuard Shell Launcher
+
+A lightweight terminal UI for managing WireGuard configurations and launching isolated network namespaces with VPN tunnels.
+
+## Features
+
+* **Instant Startup**: Replaces Docker containers with Linux network namespaces (zero build time, native user UID).
+* **Pure & Equipment Modes**: Connect to remote VPNs or bridge to USB-ethernet connected equipment simultaneously via VETH pairs.
+* **Crash-Safe Recovery**: Tracks active sessions. If your terminal crashes or SSH drops, you can restore the orphaned namespace on next launch.
+* **TUI Management**: Create, edit, and delete WireGuard configs directly from the curses menu (`n`, `e`, `d`).
+
+## Quick Start
+
+1. Place your `.conf` files in `configs/vpn/`.
+2. Run: `python3 launch.py`
+3. Select a config and press **Enter**.
+
+### Equipment Link Mode (VETH)
+
+To configure USB-connected devices (PLCs, switches) while keeping internet on the host:
+
+1. Add a `[Link]` section to your WireGuard config:
+   ```ini
+   [Link]
+   Interface = enp3s0u1  # Physical USB-ethernet device name
+   Address = 192.168.5.2/24
+   ```
+2. Launch and press **m** (multi-link) to start the equipment session.
+3. The shell will have `wg0` for VPN traffic and `eq0` (VETH link) for direct equipment access.
+
+## Architecture
+
+* **`launch.py`**: Python TUI for config discovery, parsing, and workflow.
+* **`wg-ns.sh`**: Strict POSIX shell engine handling namespace lifecycle, routing, and DNS preservation.
+* **`.wg-tracker/`**: Session state directory for tracking active/orphaned namespaces.
+
+## Troubleshooting
+
+* **"Stale session" warnings on startup?** A previous terminal crashed or SSH dropped. Press **Enter** on the stale entry to recover it, or **d** to force-remove the orphaned namespace.
+* **No DNS inside the shell?** `wg-quick` overwrites `/etc/resolv.conf`. The engine automatically saves and restores your host's DNS configuration on every launch.
