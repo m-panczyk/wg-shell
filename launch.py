@@ -173,6 +173,13 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
             break
         
         item = items[idx]
+        
+        if item is None:
+            # Sentinel for "bare shell (no VPN)" option
+            row = " > ───────────────────"
+            stdscr.addstr(y, 0, row.ljust(LIST_W - 1)[:LIST_W - 1])
+            continue
+        
         is_stale = isinstance(item, str)  # Stale sessions are just names
         label = item if is_stale else item.label
         ip_tag = f"  {item.ip}" if not is_stale and item.ip else ""
@@ -196,12 +203,17 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
     if selected < len(items):
         item = items[selected]
         is_stale = isinstance(item, str)
-        detail = _detail_lines(item) if not is_stale else [
-            f"Orphaned session found: {item}",
-            "",
-            "Press Enter to recover / attach to this namespace.",
-            "It will be automatically cleaned up when you exit."
-        ]
+        if item is None:
+            detail = ["No VPN selected.", "", "Launches a bare shell on the host network."]
+        elif is_stale:
+            detail = [
+                f"Orphaned session found: {item}",
+                "",
+                "Press Enter to recover / attach to this namespace.",
+                "It will be automatically cleaned up when you exit."
+            ]
+        else:
+            detail = _detail_lines(item)
     else:
         detail = ["No VPN selected.", "", "Container uses normal host network."]
 

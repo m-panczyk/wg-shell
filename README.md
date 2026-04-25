@@ -4,7 +4,6 @@ A lightweight terminal UI for managing WireGuard configurations and launching is
 
 ## Features
 
-* **Instant Startup**: Replaces Docker containers with Linux network namespaces (zero build time, native user UID).
 * **Pure & Equipment Modes**: Connect to remote VPNs or bridge to USB-ethernet connected equipment simultaneously via VETH pairs.
 * **Crash-Safe Recovery**: Tracks active sessions. If your terminal crashes or SSH drops, you can restore the orphaned namespace on next launch.
 * **TUI Management**: Create, edit, and delete WireGuard configs directly from the curses menu (`n`, `e`, `d`).
