@@ -4,6 +4,42 @@
 
 set -eu
 
+# ── Permission check ────────────────────────────────────────────────
+check_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "[Error] Network namespace operations require root privileges." >&2
+        echo "        Run with: sudo $(basename "$0") ..." >&2
+        echo "" >&2
+        echo "        Or set the SUID bit on ip (not recommended):" >&2
+        echo "        sudo chmod u+s /usr/sbin/ip" >&2
+        exit 126
+    fi
+}
+
+# Check that /var/run/netns or /run/netns exists (some systems need it)
+check_netns_support() {
+    _nsdir=""
+    if [ -d /run/netns ]; then
+        _nsdir=/run/netns
+    elif [ -d /var/run/netns ]; then
+        _nsdir=/var/run/netns
+    fi
+    
+    if [ -z "$_nsdir" ]; then
+        echo "[Error] No network namespace directory found (/run/netns or /var/run/netns)." >&2
+        echo "        Install iproute2 and ensure the kernel has CONFIG_NET_NS=y." >&2
+        exit 126
+    fi
+    
+    # Verify we can write to it (requires root)
+    if ! touch "$_nsdir/.wg-check" 2>/dev/null; then
+        echo "[Error] Cannot write to $_nsdir — need root privileges." >&2
+        echo "        Run with: sudo $(basename "$0") ..." >&2
+        exit 126
+    fi
+    rm -f "$_nsdir/.wg-check" 2>/dev/null || true
+}
+
 # ── Constants & State ────────────────────────────────────────────────
 BASE_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$PWD")")
 TRACKER="${BASE_DIR}/.wg-tracker"
@@ -63,6 +99,10 @@ while [ $# -gt 0 ]; do
         *) echo "Unknown arg: $1"; usage ;;
     esac
 done
+
+# ── Permission & environment checks ──────────────────────────────────
+check_root
+check_netns_support
 
 # ── Garbage Collection (Stale Session Sweep) ─────────────────────────
 mkdir -p "$TRACKER"

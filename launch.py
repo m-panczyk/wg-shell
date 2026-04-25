@@ -155,7 +155,7 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
     TITLE_H = 1
     HINT_H = 1
     STATUS_H = 1
-    BODY_H = h - TITLE_H - HINT_H - STATUS_H - 1
+    BODY_H = max(1, h - TITLE_H - HINT_H - STATUS_H - 1)
     LIST_W = max(28, w // 3)
     DETAIL_W = w - LIST_W - 1
 
@@ -164,11 +164,10 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
     stdscr.addstr(0, 0, " WireGuard Namespace Launcher ".center(w)[:w])
     stdscr.attroff(curses.A_REVERSE | curses.A_BOLD)
 
-    # List panel
-    list_y = TITLE_H
+    # ── List panel (left column) ──────────────────────────────────────
     for i in range(BODY_H):
         idx = i + list_scroll
-        y = list_y + i
+        y = TITLE_H + i
         if y >= h - HINT_H - STATUS_H - 1 or idx >= len(items):
             break
         
@@ -176,35 +175,40 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
         
         if item is None:
             # Sentinel for "bare shell (no VPN)" option
-            row = " > ───────────────────"
-            stdscr.addstr(y, 0, row.ljust(LIST_W - 1)[:LIST_W - 1])
+            row = " ────────────────"
+            stdscr.addstr(y, 0, row[:LIST_W - 1])
             continue
         
         is_stale = isinstance(item, str)  # Stale sessions are just names
         label = item if is_stale else item.label
         ip_tag = f"  {item.ip}" if not is_stale and item.ip else ""
-        row = f" {'>' if idx == selected else ' '} {label}{ip_tag}".ljust(LIST_W - 1)[:LIST_W - 1]
+        prefix = '>' if idx == selected else ' '
+        row = f" {prefix} {label}{ip_tag}"[:LIST_W - 1]
         
         if idx == selected:
             stdscr.attron(curses.A_REVERSE | curses.A_BOLD)
-            stdscr.addstr(y, 0, row)
+        stdscr.addstr(y, 0, row.ljust(LIST_W - 1)[:LIST_W - 1])
+        if idx == selected:
             stdscr.attroff(curses.A_REVERSE | curses.A_BOLD)
-        else:
-            stdscr.addstr(y, 0, row)
 
-    # Divider
-    for row in range(TITLE_H, h - HINT_H - STATUS_H - 1):
+    # ── Divider ───────────────────────────────────────────────────────
+    for y in range(TITLE_H, h - HINT_H - STATUS_H - 1):
         try:
-            stdscr.addch(row, LIST_W, curses.ACS_VLINE)
+            stdscr.addch(y, LIST_W, curses.ACS_VLINE)
         except curses.error:
             pass
 
-    # Detail panel
+    # ── Detail panel (right column) ───────────────────────────────────
+    detail = []
     if selected < len(items):
         item = items[selected]
         is_stale = isinstance(item, str)
         if item is None:
-            detail = ["No VPN selected.", "", "Launches a bare shell on the host network."]
+            detail = [
+                "No VPN selected.",
+                "",
+                "Launches a bare shell on the host network."
+            ]
         elif is_stale:
             detail = [
                 f"Orphaned session found: {item}",
@@ -214,35 +218,36 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
             ]
         else:
             detail = _detail_lines(item)
-    else:
-        detail = ["No VPN selected.", "", "Container uses normal host network."]
 
     dx = LIST_W + 1
     for i in range(BODY_H):
         dl = i + detail_scroll
-        y = list_y + i
-        if y >= h - HINT_H - STATUS_H - 1 or dl >= len(detail):
+        y = TITLE_H + i
+        end_y = h - HINT_H - STATUS_H - 1
+        if y >= end_y or dl >= len(detail):
             break
         
         text = detail[dl]
-        if text.startswith("[") and text.endswith("]"):
-            stdscr.attron(curses.A_BOLD)
-            stdscr.addstr(y, dx, text[:DETAIL_W - 1])
-            stdscr.attroff(curses.A_BOLD)
-        elif text.startswith("file:") or REDACTED in text:
-            stdscr.attron(curses.A_DIM)
-            stdscr.addstr(y, dx, text[:DETAIL_W - 1])
-            stdscr.attroff(curses.A_DIM)
-        else:
-            stdscr.addstr(y, dx, text[:DETAIL_W - 1])
+        try:
+            if text.startswith("[") and text.endswith("]"):
+                stdscr.attron(curses.A_BOLD)
+                stdscr.addstr(y, dx, text[:DETAIL_W - 1])
+                stdscr.attroff(curses.A_BOLD)
+            elif text.startswith("file:") or REDACTED in text:
+                stdscr.attron(curses.A_DIM)
+                stdscr.addstr(y, dx, text[:DETAIL_W - 1])
+                stdscr.attroff(curses.A_DIM)
+            else:
+                stdscr.addstr(y, dx, text[:DETAIL_W - 1])
+        except curses.error:
+            pass
 
-    # Hint bar
+    # ── Hint bar & status bar ─────────────────────────────────────────
     hint = " ↑↓/jk select   Enter launch/recover   n new   e edit   d delete   m link   q quit "
     stdscr.attron(curses.A_DIM)
     stdscr.addstr(h - HINT_H - STATUS_H - 1, 0, hint.ljust(w)[:w])
     stdscr.attroff(curses.A_DIM)
 
-    # Status bar
     if status:
         stdscr.attron(curses.A_BOLD)
         stdscr.addstr(h - STATUS_H - 1, 0, status[:w - 1].ljust(w - 1))
@@ -361,9 +366,34 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 
 # ── Namespace helpers ─────────────────────────────────────────────────────
 
+def _check_root() -> bool:
+    """Return True if running as root (or we have /var/run/netns write access)."""
+    try:
+        with open("/var/run/netns/.wg-perm-test", "w") if os.path.exists("/var/run/netns") else open("/run/netns/.wg-perm-test", "w"):
+            pass
+        return True
+    except PermissionError:
+        return False
+    except FileNotFoundError:
+        # Neither dir exists — namespace support probably not available
+        return False
+    finally:
+        for p in ("/var/run/netns/.wg-perm-test", "/run/netns/.wg-perm-test"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def launch_session(cfg: WgConfig | None):
     ns_script = SCRIPT_DIR / "wg-ns.sh"
     
+    # Pre-flight root check with a user-friendly message
+    if not _check_root():
+        print("\n[Error] Network namespace operations require root/sudo.")
+        print("        Run as: sudo python3 launch.py")
+        sys.exit(126)
+
     cmd = [str(ns_script), str(cfg.path)]
     if cfg.link_iface:
         cmd += ["--link", cfg.link_iface]
@@ -374,6 +404,12 @@ def launch_session(cfg: WgConfig | None):
 
 def recover_session(ns_name: str):
     ns_script = SCRIPT_DIR / "wg-ns.sh"
+    
+    # Pre-flight root check
+    if not _check_root():
+        print("\n[Error] Network namespace operations require root/sudo.")
+        print("        Run as: sudo python3 launch.py")
+        sys.exit(126)
     
     cmd = [str(ns_script), ns_name, "--mode", "restore"]
     
@@ -414,14 +450,15 @@ def tui(stdscr):
         key = stdscr.getch()
         status = ""
 
-        if key in (curses.KEY_UP, ord("k")):
+        # ── Navigation (robust: support curses keys + numeric fallbacks) ──
+        if key in (curses.KEY_UP, 259, 57399, ord("k"), ord("K")):          # KEY_UP + numeric + vim k/K
             if selected > 0:
                 selected -= 1
                 detail_scroll = 0
                 if selected < list_scroll:
                     list_scroll = selected
 
-        elif key in (curses.KEY_DOWN, ord("j")):
+        elif key in (curses.KEY_DOWN, 261, 57400, ord("j"), ord("J")):      # KEY_DOWN + numeric + vim j/J
             if selected < items_len() - 1:
                 selected += 1
                 detail_scroll = 0
