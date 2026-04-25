@@ -1,0 +1,17 @@
+# Session tracking state (leaked sessions)
+.wg-tracker/
+
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+.env
+.venv/
+
+# Secrets (WireGuard keys should NEVER be committed)
+configs/vpn/**/*.key
+config_secrets.*
+
+# OS files
+.DS_Store
+Thumbs.db
