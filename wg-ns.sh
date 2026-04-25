@@ -4,41 +4,13 @@
 
 set -eu
 
-# ── Permission check ────────────────────────────────────────────────
-check_root() {
-    if [ "$(id -u)" -ne 0 ]; then
-        echo "[Error] Network namespace operations require root privileges." >&2
-        echo "        Run with: sudo $(basename "$0") ..." >&2
-        echo "" >&2
-        echo "        Or set the SUID bit on ip (not recommended):" >&2
-        echo "        sudo chmod u+s /usr/sbin/ip" >&2
-        exit 126
-    fi
-}
-
-# Check that /var/run/netns or /run/netns exists (some systems need it)
-check_netns_support() {
-    _nsdir=""
-    if [ -d /run/netns ]; then
-        _nsdir=/run/netns
-    elif [ -d /var/run/netns ]; then
-        _nsdir=/var/run/netns
-    fi
-    
-    if [ -z "$_nsdir" ]; then
-        echo "[Error] No network namespace directory found (/run/netns or /var/run/netns)." >&2
-        echo "        Install iproute2 and ensure the kernel has CONFIG_NET_NS=y." >&2
-        exit 126
-    fi
-    
-    # Verify we can write to it (requires root)
-    if ! touch "$_nsdir/.wg-check" 2>/dev/null; then
-        echo "[Error] Cannot write to $_nsdir — need root privileges." >&2
-        echo "        Run with: sudo $(basename "$0") ..." >&2
-        exit 126
-    fi
-    rm -f "$_nsdir/.wg-check" 2>/dev/null || true
-}
+# ── Auto-sudo escalation ─────────────────────────────────────────────
+# If not root, re-execute this script under sudo with the same arguments.
+# This eliminates "Permission denied" errors and means you don't need
+# to prefix the launcher command with sudo.
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo "$0" "$@"
+fi
 
 # ── Constants & State ────────────────────────────────────────────────
 BASE_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$PWD")")
@@ -68,14 +40,22 @@ setup_veth_link() {
     local veth_host="veth-host-${NS_NAME}"
     local EQ_NS_IP="192.168.5.2/24"  # Namespace-side IP for equipment link
     
-    # Create VETH pair
-    ip link add "$veth_host" type veth peer name "$veth_ns"
+    echo "[Setting up VETH pair: $veth_ns <-> $veth_host]" >&2
+    
+    if ! ip link add "$veth_host" type veth peer name "$veth_ns"; then
+        echo "[Error] Failed to create VETH pair." >&2
+        return 1
+    fi
     
     # Move namespace side into our network namespace and rename it to 'eq0'
-    ip link set "$veth_ns" netns "$NS_NAME"
-    ip -n "$NS_NAME" link set "$veth_ns" name "eq0"
-    ip -n "$NS_NAME" addr add "$EQ_NS_IP" dev eq0
-    ip -n "$NS_NAME" link set eq0 up
+    if ! ip link set "$veth_ns" netns "$NS_NAME"; then
+        echo "[Error] Failed to move VETH into namespace." >&2
+        return 1
+    fi
+    
+    ip -n "$NS_NAME" link set "$veth_ns" name "eq0" || true
+    ip -n "$NS_NAME" addr add "$EQ_NS_IP" dev eq0 || true
+    ip -n "$NS_NAME" link set eq0 up || true
     
     # Host side: assign an IP in the equipment subnet to reach the namespace
     local HOST_VETH_IP="192.168.5.1/24"
@@ -83,12 +63,17 @@ setup_veth_link() {
     ip link set "$veth_host" up
     
     # Inside the namespace: direct L2 route to equipment subnet (no gateway needed)
-    ip netns exec "$NS_NAME" ip route add 192.168.5.0/24 dev eq0
+    ip netns exec "$NS_NAME" ip route add 192.168.5.0/24 dev eq0 2>/dev/null || true
+    
+    echo "[VETH link ready: host=$veth_host (192.168.5.1), ns=eq0 (192.168.5.2)]" >&2
 }
 
 # ── Argument Parsing ─────────────────────────────────────────────────
 
-if [ $# -lt 1 ]; then usage; fi
+if [ $# -lt 1 ]; then
+    echo "[Error] Usage: wg-ns.sh <config.conf> [--link <interface>] [--mode restore]" >&2
+    exit 1
+fi
 CONF_PATH="$1"
 shift
 
@@ -96,13 +81,9 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --link) LINK_IFACE="${2:-}"; shift 2 ;;
         --mode) MODE="${2:-launch}"; shift 2 ;;
-        *) echo "Unknown arg: $1"; usage ;;
+        *) echo "[Error] Unknown argument: $1"; exit 1 ;;
     esac
 done
-
-# ── Permission & environment checks ──────────────────────────────────
-check_root
-check_netns_support
 
 # ── Garbage Collection (Stale Session Sweep) ─────────────────────────
 mkdir -p "$TRACKER"
@@ -135,7 +116,7 @@ for entry in "${TRACKER}"/*; do
 done
 
 if [ -n "$stale_sessions" ]; then
-    echo "Found stale/leaked sessions: ${stale_sessions}" >&2
+    echo "[Found stale/leaked sessions:${stale_sessions}]" >&2
     printf "\nRestore or delete them? [R/d/N] " >&2
     read RESPONSE
     
@@ -145,11 +126,11 @@ if [ -n "$stale_sessions" ]; then
             for ns in ${stale_sessions}; do
                 rm -f "${TRACKER}/${ns}"
                 ip netns del "$ns" 2>/dev/null || true
-                echo "Removed stale session: $ns" >&2
+                echo "[Removed stale session: $ns]" >&2
             done
             exit 0
             ;;
-        *) echo "[Skipping cleanup]" >&2; exit 1 ;;
+        *) echo "[Skipping cleanup]"; exit 1 ;;
     esac
 fi
 
@@ -185,47 +166,75 @@ if [ "$MODE" = "restore" ]; then
 fi
 
 # ── Setup: New Session (Launch Mode) ─────────────────────────────────
+
 NS_NAME="wg-$(basename "$CONF_PATH" .conf)-$$"
 WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
 trap cleanup_tracker EXIT INT TERM
 
-mkdir -p "$WORKDIR"
-
-echo "[Launching session: ${NS_NAME}]" >&2
+echo "[=== Starting session: $NS_NAME ===]" >&2
 echo "[Config: ${CONF_PATH}]" >&2
 if [ -n "$LINK_IFACE" ]; then echo "[Equipment Link: ${LINK_IFACE}]" >&2; fi
 
-# Save host DNS before wg-quick clobbers it
-cp /etc/resolv.conf "${WORKDIR}/dns.bak"
-
-# 1. Create the namespace
-ip netns add "$NS_NAME" || { echo "[Error] Failed to create namespace." >&2; exit 1; }
-
-# 2. Bring up WireGuard inside the namespace
+# Verify config file exists before proceeding
 if [ ! -f "$CONF_PATH" ]; then
     echo "[Error] Config file not found: ${CONF_PATH}" >&2
     exit 1
 fi
 
-ip netns exec "$NS_NAME" wg-quick up "$CONF_PATH" || {
+mkdir -p "$WORKDIR"
+
+# Save host DNS before wg-quick clobbers it
+if [ -f /etc/resolv.conf ]; then
+    cp /etc/resolv.conf "${WORKDIR}/dns.bak"
+    echo "[DNS backup saved]" >&2
+else
+    echo "[Warning] No /etc/resolv.conf found, skipping DNS backup" >&2
+fi
+
+# 1. Create the namespace
+echo "[Creating network namespace: ${NS_NAME}]" >&2
+if ! ip netns add "$NS_NAME"; then
+    echo "[Error] Failed to create namespace '${NS_NAME}'." >&2
+    echo "        Is CONFIG_NET_NS=y in your kernel?" >&2
+    exit 1
+fi
+
+# Verify the namespace was created
+if ! ip netns list | grep -q "^${NS_NAME}"; then
+    echo "[Error] Namespace '${NS_NAME}' appears not to exist after creation." >&2
+    exit 1
+fi
+echo "[Namespace created successfully]" >&2
+
+# 2. Bring up WireGuard inside the namespace
+echo "[Starting WireGuard with: ${CONF_PATH}]" >&2
+if ! ip netns exec "$NS_NAME" wg-quick up "$CONF_PATH"; then
     echo "[Error] Failed to start WireGuard." >&2
+    echo "        Check your config file and ensure wg is installed." >&2
+    # Clean up the namespace on failure
     ip netns del "$NS_NAME" 2>/dev/null || true
     exit 1
-}
+fi
+echo "[WireGuard interface is up]" >&2
 
 # 3. Restore DNS (wg-quick replaces it with its own peers)
-ip netns exec "$NS_NAME" cp "${WORKDIR}/dns.bak" /etc/resolv.conf
+if [ -f "${WORKDIR}/dns.bak" ]; then
+    echo "[Restoring host DNS to namespace]" >&2
+    ip netns exec "$NS_NAME" cp "${WORKDIR}/dns.bak" /etc/resolv.conf 2>/dev/null || \
+        echo "[Warning] Could not restore DNS (namespace resolv.conf may be read-only)" >&2
+fi
 
 # 4. Equipment Link Setup (VETH pair)
 if [ -n "$LINK_IFACE" ]; then
-    echo "[Setting up VETH equipment link...]" >&2
-    setup_veth_link
+    setup_veth_link || echo "[Warning] Equipment link setup failed, continuing without it]" >&2
 fi
 
 # Write tracker file so Garbage Collector knows who owns it now
 echo "PARENT_PID=$$" > "${TRACKER}/${NS_NAME}"
+echo "[Session tracking: ${TRACKER}/${NS_NAME}]" >&2
 
 # 5. Launch Shell inside namespace
+echo "[=== Entering interactive shell ===]" >&2
 exec env WG_WORKDIR="$WORKDIR" ip netns exec "$NS_NAME" sh -c '
     # Restore DNS one last time right before shell starts
     if [ -n "${WG_WORKDIR:-}" ] && [ -f "${WG_WORKDIR}/dns.bak" ]; then

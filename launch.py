@@ -34,7 +34,7 @@ PersistentKeepalive = 25
 """
 
 
-# ── Data model ────────────────────────────────────────────────────────────
+# ── Data model ────────────────────────────────────────────────────────
 
 @dataclass
 class WgConfig:
@@ -119,34 +119,31 @@ def _detail_lines(cfg: WgConfig) -> list[str]:
     return lines
 
 
-# ── Session Tracker / Recovery ────────────────────────────────────────────
+# ── Session Tracker / Recovery ────────────────────────────────────────
 
 def get_stale_sessions() -> list[tuple[str, Path]]:
     """Returns [(namespace_name, config_path_or_None)] for orphaned sessions."""
     if not TRACKER_DIR.exists():
         return []
-    
+
     stale = []
-    # Map active namespaces to their tracker entries
     for entry in sorted(TRACKER_DIR.iterdir()):
         if not entry.is_file():
             continue
         ns_name = entry.name
         if "veth" in ns_name:
             continue
-            
+
         pid_line = entry.read_text().strip()
         if "PARENT_PID=" in pid_line:
             parent_pid = pid_line.split("=")[1]
-            # Check if namespace still exists but owner is dead
             result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
             if ns_name + " " in result.stdout or ns_name == result.stdout.strip():
-                # Try to match by config path stored in the tracker, or just list it
                 stale.append((ns_name, None))
     return stale
 
 
-# ── Drawing ───────────────────────────────────────────────────────────────
+# ── Drawing ───────────────────────────────────────────────────────────
 
 def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
     stdscr.erase()
@@ -170,21 +167,21 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
         y = TITLE_H + i
         if y >= h - HINT_H - STATUS_H - 1 or idx >= len(items):
             break
-        
+
         item = items[idx]
-        
+
         if item is None:
             # Sentinel for "bare shell (no VPN)" option
             row = " ────────────────"
             stdscr.addstr(y, 0, row[:LIST_W - 1])
             continue
-        
+
         is_stale = isinstance(item, str)  # Stale sessions are just names
         label = item if is_stale else item.label
         ip_tag = f"  {item.ip}" if not is_stale and item.ip else ""
         prefix = '>' if idx == selected else ' '
         row = f" {prefix} {label}{ip_tag}"[:LIST_W - 1]
-        
+
         if idx == selected:
             stdscr.attron(curses.A_REVERSE | curses.A_BOLD)
         stdscr.addstr(y, 0, row.ljust(LIST_W - 1)[:LIST_W - 1])
@@ -226,7 +223,7 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
         end_y = h - HINT_H - STATUS_H - 1
         if y >= end_y or dl >= len(detail):
             break
-        
+
         text = detail[dl]
         try:
             if text.startswith("[") and text.endswith("]"):
@@ -249,15 +246,17 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
     stdscr.attroff(curses.A_DIM)
 
     if status:
+        # Truncate very long errors to fit on one line
+        truncated = status[:w - 1].ljust(w - 1)
         stdscr.attron(curses.A_BOLD)
-        stdscr.addstr(h - STATUS_H - 1, 0, status[:w - 1].ljust(w - 1))
+        stdscr.addstr(h - STATUS_H - 1, 0, truncated)
         stdscr.attroff(curses.A_BOLD)
 
     stdscr.noutrefresh()
     curses.doupdate()
 
 
-# ── Input prompt ──────────────────────────────────────────────────────────
+# ── Input prompt ──────────────────────────────────────────────────────
 
 def _input_prompt(stdscr, prompt: str) -> str | None:
     """Single-line input overlay. Returns text or None if cancelled."""
@@ -308,7 +307,7 @@ def _input_prompt(stdscr, prompt: str) -> str | None:
             text += chr(key)
 
 
-# ── Vim helpers ───────────────────────────────────────────────────────────
+# ── Vim helpers ───────────────────────────────────────────────────────
 
 def _open_vim(stdscr, path: Path):
     curses.endwin()
@@ -317,7 +316,7 @@ def _open_vim(stdscr, path: Path):
     curses.doupdate()
 
 
-# ── Actions ───────────────────────────────────────────────────────────────
+# ── Actions ───────────────────────────────────────────────────────────
 
 def _action_new(stdscr) -> tuple[WgConfig | None, str]:
     name = _input_prompt(stdscr, "New config name")
@@ -364,60 +363,57 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
     return ""
 
 
-# ── Namespace helpers ─────────────────────────────────────────────────────
+# ── Namespace helpers ─────────────────────────────────────────────────
 
-def _check_root() -> bool:
-    """Return True if running as root (or we have /var/run/netns write access)."""
-    try:
-        with open("/var/run/netns/.wg-perm-test", "w") if os.path.exists("/var/run/netns") else open("/run/netns/.wg-perm-test", "w"):
-            pass
-        return True
-    except PermissionError:
-        return False
-    except FileNotFoundError:
-        # Neither dir exists — namespace support probably not available
-        return False
-    finally:
-        for p in ("/var/run/netns/.wg-perm-test", "/run/netns/.wg-perm-test"):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-
-
-def launch_session(cfg: WgConfig | None):
-    ns_script = SCRIPT_DIR / "wg-ns.sh"
+def launch_session(cfg: WgConfig, stdscr) -> str:
+    """Launch wg-ns.sh via subprocess. Returns error message or '' on success.
     
-    # Pre-flight root check with a user-friendly message
-    if not _check_root():
-        print("\n[Error] Network namespace operations require root/sudo.")
-        print("        Run as: sudo python3 launch.py")
-        sys.exit(126)
+    The script runs with stderr inherited (user sees setup messages in terminal).
+    If it succeeds, wg-ns.sh execs into an interactive shell inside the namespace.
+    When that shell exits, we return to the TUI.
+    """
+    ns_script = SCRIPT_DIR / "wg-ns.sh"
 
     cmd = [str(ns_script), str(cfg.path)]
     if cfg.link_iface:
         cmd += ["--link", cfg.link_iface]
-    
-    print(f"\nLaunching namespace shell...")
-    os.execv(str(ns_script), cmd)
+
+    try:
+        proc = subprocess.run(cmd, stdout=None, stderr=None)  # inherit from parent
+        if proc.returncode == 0:
+            return ""  # user finished their namespace session
+        else:
+            # Exit code non-zero — show error in TUI status bar
+            return f"Session exited with code {proc.returncode}"
+    except FileNotFoundError:
+        return "wg-ns.sh not found"
+    except PermissionError:
+        return "Permission denied (try: sudo python3 launch.py)"
+    except Exception as exc:
+        return f"Failed to launch session: {exc}"
 
 
-def recover_session(ns_name: str):
+def recover_session(ns_name: str, stdscr) -> str:
+    """Recover an orphaned namespace session. Same pattern as launch_session."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
-    
-    # Pre-flight root check
-    if not _check_root():
-        print("\n[Error] Network namespace operations require root/sudo.")
-        print("        Run as: sudo python3 launch.py")
-        sys.exit(126)
-    
+
     cmd = [str(ns_script), ns_name, "--mode", "restore"]
-    
-    print(f"\nRecovering namespace session...")
-    os.execv(str(ns_script), cmd)
+
+    try:
+        proc = subprocess.run(cmd, stdout=None, stderr=None)  # inherit from parent
+        if proc.returncode == 0:
+            return ""  # user finished their recovered session
+        else:
+            return f"Recovery exited with code {proc.returncode}"
+    except FileNotFoundError:
+        return "wg-ns.sh not found"
+    except PermissionError:
+        return "Permission denied (try: sudo python3 launch.py)"
+    except Exception as exc:
+        return f"Failed to recover session: {exc}"
 
 
-# ── Main TUI loop ─────────────────────────────────────────────────────────
+# ── Main TUI loop ─────────────────────────────────────────────────────
 
 def tui(stdscr):
     curses.curs_set(0)
@@ -445,20 +441,20 @@ def tui(stdscr):
     while True:
         # Combine configs and stale sessions for the list
         current_items = [c for c in configs] + stale + [None]
-        
+
         _draw(stdscr, current_items, selected, list_scroll, detail_scroll, status)
         key = stdscr.getch()
         status = ""
 
         # ── Navigation (robust: support curses keys + numeric fallbacks) ──
-        if key in (curses.KEY_UP, 259, 57399, ord("k"), ord("K")):          # KEY_UP + numeric + vim k/K
+        if key in (curses.KEY_UP, 259, 57399, ord("k"), ord("K")):
             if selected > 0:
                 selected -= 1
                 detail_scroll = 0
                 if selected < list_scroll:
                     list_scroll = selected
 
-        elif key in (curses.KEY_DOWN, 261, 57400, ord("j"), ord("J")):      # KEY_DOWN + numeric + vim j/J
+        elif key in (curses.KEY_DOWN, 261, 57400, ord("j"), ord("J")):
             if selected < items_len() - 1:
                 selected += 1
                 detail_scroll = 0
@@ -473,23 +469,33 @@ def tui(stdscr):
 
         elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER):
             chosen_item = current_items[selected]
-            
+
             if chosen_item is None:
-                # Launch without VPN
+                # Launch without VPN — use subprocess so errors are catchable
                 status = "Launching bare shell..."
-                curses.endwin()
-                os.execvp("fish", ["fish"])
-                return
-            
+                try:
+                    proc = subprocess.run(["fish"], stdout=None, stderr=None)
+                except FileNotFoundError:
+                    # Try bash as fallback
+                    try:
+                        subprocess.run(["bash"], stdout=None, stderr=None)
+                    except FileNotFoundError:
+                        subprocess.run(["sh"], stdout=None, stderr=None)
+                continue
+
             elif isinstance(chosen_item, str):
-                # Recover stale session
-                recover_session(chosen_item)
-                return
-                
+                # Recover stale session — use subprocess to capture errors
+                result = recover_session(chosen_item, stdscr)
+                if result:
+                    status = f"Recovery failed: {result}"
+                continue
+
             else:
-                # Launch new VPN session
-                launch_session(chosen_item)
-                return
+                # Launch new VPN session — use subprocess to capture errors
+                result = launch_session(chosen_item, stdscr)
+                if result:
+                    status = f"Launch failed: {result}"
+                continue
 
         elif key == ord("n"):
             new_cfg, status = _action_new(stdscr)
@@ -524,9 +530,10 @@ def tui(stdscr):
                     status = "No equipment interface configured in this config."
                 else:
                     status = f"Starting equipment session for '{cfg.label}'..."
-                    curses.endwin()
-                    launch_session(cfg)
-                    return
+                    result = launch_session(cfg, stdscr)
+                    if result:
+                        status = f"Equipment session failed: {result}"
+                    continue
             else:
                 status = "Nothing to link."
 
