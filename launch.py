@@ -275,7 +275,7 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
             pass
 
     # ── Hint bar & status bar ─────────────────────────────────────────
-    hint = " ↑↓/jk select   Enter launch/recover   n new   e edit   d delete   m link   q quit "
+    hint = " ↑↓/jk select   Enter launch/recover   d/x delete   m link   n new   e edit   q quit "
     stdscr.attron(curses.A_DIM)
     stdscr.addstr(h - HINT_H - STATUS_H - 1, 0, hint.ljust(w)[:w])
     stdscr.attroff(curses.A_DIM)
@@ -351,6 +351,37 @@ def _open_vim(stdscr, path: Path):
     curses.doupdate()
 
 
+# ── Session Cleanup ───────────────────────────────────────────────────
+
+def _cleanup_stale_sessions(stdscr, stale: list[StaleSession]) -> str:
+    """Remove ALL stale sessions immediately — namespace + tracker files."""
+    if not stale:
+        return "No stale sessions to clean up."
+
+    h, w = stdscr.getmaxyx()
+    msg = f" Delete {len(stale)} stale session(s)? (y/N) ".center(w)[:w]
+    stdscr.attron(curses.A_BOLD | curses.A_REVERSE)
+    stdscr.addstr(h // 2 - 1, max(0, (w - len(msg)) // 2), msg.ljust(w)[:w])
+    stdscr.attroff(curses.A_BOLD | curses.A_REVERSE)
+    stdscr.refresh()
+
+    key = stdscr.getch()
+    if key not in (ord("y"), ord("Y")):
+        return "Cleanup cancelled."
+
+    removed = 0
+    for s in stale:
+        # Remove namespace
+        subprocess.run(["ip", "netns", "del", s.ns_name], capture_output=True)
+        # Remove tracker file
+        tracker_file = TRACKER_DIR / s.ns_name
+        if tracker_file.is_file():
+            tracker_file.unlink()
+        removed += 1
+
+    return f"Removed {removed} stale session(s)."
+
+
 # ── Actions ───────────────────────────────────────────────────────────
 
 def _action_new(stdscr) -> tuple[WgConfig | None, str]:
@@ -401,20 +432,20 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 # ── Namespace helpers ─────────────────────────────────────────────────
 
 def _refresh_tui(stdscr) -> None:
-    """Przywróć TUI po wyjściu z sesji (child process mógł zostawić terminal w stanie fullscreen)."""
-    curses.endwin()
-    stdscr.clear()
-    stdscr.refresh()
-    curses.doupdate()
+    """Przywróć TUI po wyjściu z sesji — bezpieczny reset curses po subprocess."""
+    try:
+        curses.endwin()          # exit full-screen, restore tty settings
+    except curses.error:
+        pass                     # already out of full-screen mode
+    try:
+        stdscr.clear()           # clear screen buffer
+        stdscr.refresh()         # push to terminal
+        curses.doupdate()
+    except curses.error:
+        pass                     # ignore draw errors on recovery
 
-
-def launch_session(cfg: WgConfig, stdscr) -> str:
-    """Launch wg-ns.sh via subprocess. Returns error message or '' on success.
-    
-    The script runs with stderr inherited (user sees setup messages in terminal).
-    If it succeeds, wg-ns.sh execs into an interactive shell inside the namespace.
-    When that shell exits, we return to the TUI.
-    """
+def launch_session(cfg: WgConfig, stdscr, timeout: int = 300) -> str:
+    """Launch wg-ns.sh via subprocess. Returns error message or '' on success."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
 
     cmd = [str(ns_script), str(cfg.path)]
@@ -422,36 +453,38 @@ def launch_session(cfg: WgConfig, stdscr) -> str:
         cmd += ["--link", cfg.link_iface]
 
     try:
-        proc = subprocess.run(cmd, stdout=None, stderr=None)  # inherit from parent
+        proc = subprocess.run(cmd, stdout=None, stderr=None, timeout=timeout)
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied running wg-ns.sh (check sudoers config)"
+    except subprocess.TimeoutExpired:
+        return f"Session timed out after {timeout}s — namespace may still be active"
     except Exception as exc:
         return f"Failed to launch session: {exc}"
 
-    # Always refresh curses state after child process returns — it may have
-    # left the terminal in a non-standard state (e.g. fish/bash clearing).
     _refresh_tui(stdscr)
 
     if proc.returncode == 0:
-        return ""  # user finished their namespace session
+        return ""
     else:
         return f"Session exited with code {proc.returncode}"
 
 
-def recover_session(ns_name: str, stdscr) -> str:
+def recover_session(ns_name: str, stdscr, timeout: int = 300) -> str:
     """Recover an orphaned namespace session. Same pattern as launch_session."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
 
     cmd = [str(ns_script), ns_name, "--mode", "restore"]
 
     try:
-        proc = subprocess.run(cmd, stdout=None, stderr=None)  # inherit from parent
+        proc = subprocess.run(cmd, stdout=None, stderr=None, timeout=timeout)
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied running wg-ns.sh (check sudoers config)"
+    except subprocess.TimeoutExpired:
+        return f"Recovery timed out after {timeout}s — namespace may still be active"
     except Exception as exc:
         return f"Failed to recover session: {exc}"
 
@@ -480,10 +513,10 @@ def tui(stdscr):
     h, _ = stdscr.getmaxyx()
     visible = max(1, h - 4)
 
-    # Check for stale/leaked sessions on startup
+    # Check for stale/leaked sessions on startup — offer immediate cleanup
     stale = get_stale_sessions()
     if stale:
-        status = f"WARNING: {len(stale)} stale session(s) detected! (Press Enter to recover)"
+        status = f"WARNING: {len(stale)} stale session(s) detected! Press 'd' to delete, Enter to recover"
 
     def items_len():
         return len(configs) + len(stale) + 1
@@ -567,13 +600,41 @@ def tui(stdscr):
                 status = "Nothing to edit."
 
         elif key == ord("d"):
-            if selected < len(configs):
+            # Delete config (normal) OR stale session
+            if selected >= len(configs) and selected < items_len() - 1:
+                # Focused on a stale session — delete that one immediately
+                stale_idx = selected - len(configs)
+                if 0 <= stale_idx < len(stale):
+                    s = stale[stale_idx]
+                    h, w = stdscr.getmaxyx()
+                    msg = f" Delete orphaned '{s.ns_name}'? (y/N) ".center(w)[:w]
+                    stdscr.attron(curses.A_BOLD | curses.A_REVERSE)
+                    stdscr.addstr(h // 2, max(0, (w - len(msg)) // 2), msg.ljust(w)[:w])
+                    stdscr.attroff(curses.A_BOLD | curses.A_REVERSE)
+                    stdscr.refresh()
+
+                    confirm = stdscr.getch()
+                    if confirm in (ord("y"), ord("Y")):
+                        # Remove namespace
+                        subprocess.run(["ip", "netns", "del", s.ns_name], capture_output=True)
+                        # Remove tracker file
+                        tracker_file = TRACKER_DIR / s.ns_name
+                        if tracker_file.is_file():
+                            tracker_file.unlink()
+                        stale.pop(stale_idx)
+                        selected = min(selected, items_len() - 1)
+                        status = f"Removed orphaned session: {s.ns_name}"
+                    else:
+                        status = "Deletion cancelled."
+                continue
+
+            elif selected < len(configs):
                 status = _action_delete(stdscr, configs[selected])
                 if status.startswith("Deleted"):
                     configs = find_configs()
                     selected = min(selected, items_len() - 1)
             else:
-                status = "Cannot delete (no VPN)."
+                status = "Nothing to delete."
 
         elif key == ord("m"):
             if selected < len(configs):
@@ -588,6 +649,15 @@ def tui(stdscr):
                     continue
             else:
                 status = "Nothing to link."
+
+        elif key == ord("x"):
+            # Bulk cleanup ALL stale sessions (immediate, no recovery)
+            if stale:
+                status = _cleanup_stale_sessions(stdscr, stale)
+                stale = get_stale_sessions()  # refresh list after cleanup
+                selected = min(selected, items_len() - 1)
+            else:
+                status = "No stale sessions to clean up."
 
         elif key in (ord("q"), ord("Q"), 27):
             return
