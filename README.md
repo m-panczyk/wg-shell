@@ -22,8 +22,10 @@ To configure USB-connected devices (PLCs, switches) while keeping internet on th
    ```ini
    [Link]
    Interface = enp3s0u1  # Physical USB-ethernet device name
-   Address = 192.168.5.2/24
+   Address = 192.168.5.0/24  # Subnet — host gets .1, namespace eq0 gets .2
    ```
+   If `Address` is omitted, defaults to `192.168.5.x/24`. The IPs are auto-derived: host=network+1, ns=gateway+2 (e.g., `/24` → 192.168.5.1/24 host, 192.168.5.2/24 ns).
+
 2. Launch and press **m** (multi-link) to start the equipment session.
 3. The shell will have `wg0` for VPN traffic and `eq0` (VETH link) for direct equipment access.
 
@@ -37,3 +39,7 @@ To configure USB-connected devices (PLCs, switches) while keeping internet on th
 
 * **"Stale session" warnings on startup?** A previous terminal crashed or SSH dropped. Press **Enter** on the stale entry to recover it, or **d** to force-remove the orphaned namespace.
 * **No DNS inside the shell?** `wg-quick` overwrites `/etc/resolv.conf`. The engine automatically saves and restores your host's DNS configuration on every launch.
+
+## Known Limitations
+
+* **SIGKILL (kill -9) leaves orphaned sessions**: The cleanup trap catches EXIT, INT, and TERM signals but not SIGKILL (by design — `trap` does not support SIGKILL). A `kill -9` will leave the network namespace behind until the next launch's garbage collection sweep detects and removes it. Always use Ctrl-C or `SIGTERM` to exit cleanly.

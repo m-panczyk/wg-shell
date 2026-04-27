@@ -36,7 +36,7 @@ PersistentKeepalive = 25
 
 # ── Data model ────────────────────────────────────────────────────────
 
-@dataclass
+@dataclass(frozen=True)
 class WgConfig:
     path: Path
     label: str
@@ -49,6 +49,13 @@ class WgConfig:
     @property
     def rel_path(self) -> str:
         return str(self.path.relative_to(CONFIGS_DIR))
+
+
+@dataclass(frozen=True)
+class StaleSession:
+    """Discriminator for orphaned namespace sessions (fixes Issue #12)."""
+    ns_name: str
+    config_path: Path | None = None  # Loaded from tracker CONF metadata if available
 
 
 def _parse_config(path: Path) -> WgConfig:
@@ -121,10 +128,24 @@ def _detail_lines(cfg: WgConfig) -> list[str]:
 
 # ── Session Tracker / Recovery ────────────────────────────────────────
 
-def get_stale_sessions() -> list[tuple[str, Path]]:
-    """Returns [(namespace_name, config_path_or_None)] for orphaned sessions."""
+def get_stale_sessions() -> list[StaleSession]:
+    """Returns [StaleSession] for orphaned sessions.
+    
+    Caches `ip netns list` result outside the loop (fixes Issue #11: O(n*m) → O(n+m)).
+    Loads CONF metadata from tracker files for session context (Issue #17).
+    """
     if not TRACKER_DIR.exists():
         return []
+
+    # Cache ip netns list once — Issue #11 fix
+    result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
+    existing_ns_names = set()
+    for ns_line in result.stdout.strip().split("\n"):
+        ns_line = ns_line.strip()
+        if ns_line:
+            # ip netns list output format: "name (id: X)" or just "name"
+            name = ns_line.split("(")[0].strip()
+            existing_ns_names.add(name)
 
     stale = []
     for entry in sorted(TRACKER_DIR.iterdir()):
@@ -134,12 +155,23 @@ def get_stale_sessions() -> list[tuple[str, Path]]:
         if "veth" in ns_name:
             continue
 
+        # Check if this namespace actually exists on the system
+        if ns_name not in existing_ns_names:
+            continue
+
         pid_line = entry.read_text().strip()
-        if "PARENT_PID=" in pid_line:
-            parent_pid = pid_line.split("=")[1]
-            result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-            if ns_name + " " in result.stdout or ns_name == result.stdout.strip():
-                stale.append((ns_name, None))
+
+        # Load CONF metadata from tracker (Issue #17 integration)
+        config_path: Path | None = None
+        for line in pid_line.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith("CONF="):
+                conf_file = stripped[5:]
+                if conf_file and (CONFIGS_DIR / conf_file).is_file():
+                    config_path = CONFIGS_DIR / conf_file
+                break
+
+        stale.append(StaleSession(ns_name=ns_name, config_path=config_path))
     return stale
 
 
@@ -176,8 +208,8 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
             stdscr.addstr(y, 0, row[:LIST_W - 1])
             continue
 
-        is_stale = isinstance(item, str)  # Stale sessions are just names
-        label = item if is_stale else item.label
+        is_stale = isinstance(item, StaleSession)  # Issue #12 fix: typed discriminator
+        label = item.ns_name if is_stale else item.label
         ip_tag = f"  {item.ip}" if not is_stale and item.ip else ""
         prefix = '>' if idx == selected else ' '
         row = f" {prefix} {label}{ip_tag}"[:LIST_W - 1]
@@ -199,7 +231,7 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
     detail = []
     if selected < len(items):
         item = items[selected]
-        is_stale = isinstance(item, str)
+        is_stale = isinstance(item, StaleSession)  # Issue #12 fix: typed discriminator
         if item is None:
             detail = [
                 "No VPN selected.",
@@ -207,8 +239,11 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
                 "Launches a bare shell on the host network."
             ]
         elif is_stale:
+            cfg_hint = ""
+            if item.config_path:
+                cfg_hint = f"  Config: {item.config_path.relative_to(CONFIGS_DIR)}"
             detail = [
-                f"Orphaned session found: {item}",
+                f"Orphaned session: {item.ns_name}{cfg_hint}",
                 "",
                 "Press Enter to recover / attach to this namespace.",
                 "It will be automatically cleaned up when you exit."
@@ -388,7 +423,7 @@ def launch_session(cfg: WgConfig, stdscr) -> str:
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
-        return "Permission denied (try: sudo python3 launch.py)"
+        return "Permission denied running wg-ns.sh (check sudoers config)"
     except Exception as exc:
         return f"Failed to launch session: {exc}"
 
@@ -408,7 +443,7 @@ def recover_session(ns_name: str, stdscr) -> str:
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
-        return "Permission denied (try: sudo python3 launch.py)"
+        return "Permission denied running wg-ns.sh (check sudoers config)"
     except Exception as exc:
         return f"Failed to recover session: {exc}"
 
@@ -422,7 +457,7 @@ def tui(stdscr):
     selected = 0
     list_scroll = 0
     detail_scroll = 0
-    status = ""
+    status = ""  # message for the next _draw() cycle
 
     if not configs:
         status = f"No configs found — press n to create one"
@@ -439,12 +474,12 @@ def tui(stdscr):
         return len(configs) + len(stale) + 1
 
     while True:
+
         # Combine configs and stale sessions for the list
         current_items = [c for c in configs] + stale + [None]
 
         _draw(stdscr, current_items, selected, list_scroll, detail_scroll, status)
         key = stdscr.getch()
-        status = ""
 
         # ── Navigation (robust: support curses keys + numeric fallbacks) ──
         if key in (curses.KEY_UP, 259, 57399, ord("k"), ord("K")):
@@ -483,9 +518,9 @@ def tui(stdscr):
                         subprocess.run(["sh"], stdout=None, stderr=None)
                 continue
 
-            elif isinstance(chosen_item, str):
+            elif isinstance(chosen_item, StaleSession):  # Issue #12 fix: typed discriminator
                 # Recover stale session — use subprocess to capture errors
-                result = recover_session(chosen_item, stdscr)
+                result = recover_session(chosen_item.ns_name, stdscr)
                 if result:
                     status = f"Recovery failed: {result}"
                 continue
