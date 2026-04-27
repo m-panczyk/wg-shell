@@ -1,6 +1,7 @@
-#!/bin/sh
-# wg-shell namespace engine — strict POSIX sh (no bash required)
+#!/usr/bin/env bash
+# wg-shell namespace engine — portable Linux script (requires bash)
 # Usage: wg-ns.sh <config.conf> [--link <interface>] [--mode restore]
+# Portability target: any modern Linux distro with bash (systemd, Alpine, etc.)
 
 set -eu
 
@@ -20,15 +21,17 @@ LINK_IFACE=""
 MODE="launch"
 
 # ── Bridge state (namespace → host internet) ─────────────────────────
-# A veth pair connects the namespace to wlan0 on the host.
-#   ns side:  ethX (arbitrary name) in ${BRIDGE_NET}
-#   host side: vbg-<hash> in ${BRIDGE_NET}  (NAT/masquerade to wlan0)
+# A veth pair connects the namespace to the host's outbound interface.
+#   ns side:  eth0 (arbitrary name) in ${BRIDGE_NET}
+#   host side: vbg-<hash> in ${BRIDGE_NET}  (NAT/masquerade to $OUT_IFACE)
 #
 # IMPORTANT: Linux interface names are limited to 15 characters.
-# We use sha256 truncated to 8 chars to generate unique short names.
-BRIDGE_HOST_IFACE=""   # e.g., "vbg-a3f1b9c2" (always ≤15 chars)
+# We use md5 truncated to 8 chars to generate unique short names.
+BRIDGE_HOST_IFACE=""   # e.g., "vbg_a3f1b9c2" (always ≤13 chars)
+LINK_VETH_HOST=""      # equipment veth host side, for cleanup
 BRIDGE_NET="172.20.0.0/24"
 BRIDGE_GW_HOST="172.20.0.1/24"
+OUT_IFACE=""           # dynamic outbound interface from ip route (fixes C2 leak)
 
 # ── Helpers ──────────────────────────────────────────────────────────
 
@@ -59,8 +62,8 @@ short_name() {
 #   ns routes: AllowedIPs → tun0, everything else → default gw 172.20.0.1
 
 setup_host_bridge() {
-    # Discover outbound physical interface (wlan0 or similar)
-    OUT_IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
+    # Discover outbound physical interface from routing table (fixes C2: no hardcoded wlan0)
+    OUT_IFACE=$(ip -4 route show default | awk '/^default/ {print $5; exit}')
     if [ -z "$OUT_IFACE" ]; then
         echo "[Warning] No default route on host — namespace has no internet path" >&2
         return 0
@@ -139,13 +142,12 @@ cleanup_host_bridge() {
         # Remove namespace-side interface (must exist in namespace)
         ip netns exec "$NS_NAME" ip link del eth0 2>/dev/null || true
 
-        # Remove NAT/forwarding rules (ignore errors — may already be gone)
-        # Use -o wlan0 as fallback since we don't track OUT_IFACE across cleanup calls
-        iptables -t nat -D POSTROUTING -s "$BRIDGE_NET" -o wlan0 -j MASQUERADE 2>/dev/null || true
-        iptables -t nat -D POSTROUTING -s "$BRIDGE_NET" -o enp3s0f0 -j MASQUERADE 2>/dev/null || true
-        iptables -t nat -D POSTROUTING -s "$BRIDGE_NET" -o enp4s0 -j MASQUERADE 2>/dev/null || true
-        iptables -D FORWARD -i "$BRIDGE_HOST_IFACE" -o wlan0 -j ACCEPT 2>/dev/null || true
-        iptables -D FORWARD -i "$BRIDGE_HOST_IFACE" -o enp3s0f0 -j ACCEPT 2>/dev/null || true
+        # Remove NAT/forwarding rules using the DYNAMIC OUT_IFACE (fixes C2)
+        # Only tries the actual outbound interface, not hardcoded names
+        if [ -n "$OUT_IFACE" ]; then
+            iptables -t nat -D POSTROUTING -s "$BRIDGE_NET" -o "$OUT_IFACE" -j MASQUERADE 2>/dev/null || true
+            iptables -D FORWARD -i "$BRIDGE_HOST_IFACE" -o "$OUT_IFACE" -j ACCEPT 2>/dev/null || true
+        fi
 
         # Remove host-side veth interface
         ip link del "$BRIDGE_HOST_IFACE" 2>/dev/null || true
@@ -154,30 +156,75 @@ cleanup_host_bridge() {
     fi
 }
 
+# ── VETH Link Cleanup (equipment link) ────────────────────────────────
+# Tear down the equipment VETH pair if setup was partially completed.
+# Fixes C3: no cleanup function existed, dangling veths were left behind.
+
+cleanup_veth_link() {
+    [ -z "$LINK_VETH_HOST" ] && return
+    
+    echo "[Cleaning up equipment VETH link: $LINK_VETH_HOST]" >&2
+
+    # Remove namespace-side interface (if namespace still exists)
+    if ip netns list 2>/dev/null | grep -q "^${NS_NAME}$"; then
+        ip -n "$NS_NAME" link del eq0 2>/dev/null || true
+    fi
+
+    # Remove host-side veth interface
+    ip link del "$LINK_VETH_HOST" 2>/dev/null || true
+    
+    LINK_VETH_HOST=""
+}
+
 # ── DNS bootstrap for namespace ──────────────────────────────────────
 # wg-quick writes its own DNS (10.254.254.x) to /etc/resolv.conf inside
 # the namespace. Those IPs are only reachable THROUGH WireGuard, but we
 # need DNS working *before* WireGuard is up (for peer resolution).
-# Solution: write public DNS resolvers first, then restore real DNS later.
+#
+# CRITICAL: On systemd-resolved systems, /etc/resolv.conf in the namespace
+# may be a symlink to host's file. We must backup HOST resolv.conf BEFORE
+# any bootstrap operation that might write through the symlink.
 
 bootstrap_namespace_dns() {
-    ip netns exec "$NS_NAME" sh -c '
-        echo "# Bootstrap DNS (wireguard-shell)" > /etc/resolv.conf
-        echo "nameserver 8.8.8.8" >> /etc/resolv.conf
-        echo "nameserver 1.1.1.1" >> /etc/resolv.conf
-    ' || {
-        echo "[Warning] Could not set bootstrap DNS in namespace" >&2
-        return 0
-    }
+    # Write bootstrap DNS to a file in WORKDIR, then copy into namespace
+    # This avoids writing directly to /etc/resolv.conf (which may be a symlink)
+    printf "# Bootstrap DNS (wireguard-shell)\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n" > "${WORKDIR}/resolv.bootstrap"
+    if ! ip netns exec "$NS_NAME" cp "${WORKDIR}/resolv.bootstrap" /etc/resolv.conf; then
+        echo "[Warning] Namespace DNS bootstrap failed — wg-quick may not resolve peers by hostname" >&2
+        return 0  # non-fatal: IPs in config still work
+    fi
 }
 
 restore_namespace_dns() {
     # Restore the backed-up resolv.conf so the shell sees the real DNS
     if [ -f "$WORKDIR/dns.bak" ]; then
         echo "[Restoring namespace DNS from backup]" >&2
-        ip netns exec "$NS_NAME" cp "$WORKDIR/dns.bak" /etc/resolv.conf 2>/dev/null || \
-            echo "[Warning] Could not restore DNS to namespace" >&2
+        ip netns exec "$NS_NAME" cp "${WORKDIR}/dns.bak" /etc/resolv.conf 2>/dev/null || \
+            echo "[Warning] Could not restore DNS from backup to namespace" >&2
+    else
+        echo "[Warning] No DNS backup found (${WORKDIR}/dns.bak missing) — namespace may have broken DNS" >&2
     fi
+}
+
+# ── Shell-time DNS restoration (belt-and-suspenders) ──────────────────
+# Called inside the pre-shell exec to handle cases where dns.bak was lost.
+# Fallback chain: dns.bak → resolv.bootstrap → public DNS echo (fixes H2)
+
+dns_restore() {
+    local _workdir="${1:-}"
+    
+    # Try 1: real DNS backup from host
+    if [ -n "${_workdir}" ] && [ -f "${_workdir}/dns.bak" ]; then
+        cp "${_workdir}/dns.bak" /etc/resolv.conf 2>/dev/null && return 0
+    fi
+    
+    # Try 2: bootstrap DNS (last resort)
+    if [ -n "${_workdir}" ] && [ -f "${_workdir}/resolv.bootstrap" ]; then
+        cp "${_workdir}/resolv.bootstrap" /etc/resolv.conf 2>/dev/null && return 0
+    fi
+    
+    # Try 3: echo public resolvers directly (worst case)
+    printf "nameserver 8.8.8.8\nnameserver 1.1.1.1\n" > /etc/resolv.conf 2>/dev/null || true
 }
 
 # ── Parse [Link] section from WireGuard config ────────────────────────
@@ -199,9 +246,11 @@ parse_link_address() {
         if [ $_in_link -eq 1 ] && printf '%s' "$_line" | grep -q '^[A-Za-z].*='; then
             _k=$(printf '%s' "$_line" | cut -d= -f1 | sed 's/[[:space:]]//g')
             _v=$(printf '%s' "$_line" | cut -d= -f2- | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-            case "$_k" in
-                address|Address|ADDRESS) _addr="$_v" ;;
-                interface|Interface|INTERFACE) [ -z "$LINK_IFACE" ] && LINK_IFACE="$_v" ;;
+            # Normalize key to lowercase for case-insensitive matching (fixes H3)
+            _klower=$(printf '%s' "$_k" | tr 'A-Z' 'a-z')
+            case "$_klower" in
+                address) _addr="$_v" ;;
+                interface) [ -z "$LINK_IFACE" ] && LINK_IFACE="$_v" ;;
             esac
         fi
     done < "$conf"
@@ -254,10 +303,13 @@ setup_veth_link() {
         return 1
     fi
 
+    # Track host-side interface for cleanup (fixes C3)
+    LINK_VETH_HOST="$veth_host"
+
     # Cleanup on failure — Issue #1 fix: dangling VETH removed if netns move fails
     if ! ip link set "$veth_ns" netns "$NS_NAME"; then
         echo "[Error] Failed to move equipment VETH into namespace." >&2
-        ip link del "$veth_host" 2>/dev/null || true
+        cleanup_veth_link
         return 1
     fi
 
@@ -339,7 +391,14 @@ for entry in "${TRACKER}"/*; do
 
         # Is the owner process still alive?
         if [ -n "$parent_pid" ] && kill -0 "$parent_pid" 2>/dev/null; then
-            : # Active session, leave it alone
+            # Double-check: namespace actually has WireGuard interface (fixes H5: PID recycling false positive)
+            # A recycled PID would match kill -0 but the old wg interfaces wouldn't exist in the new process's context
+            if ip netns exec "$ns_file" ls /proc/1/net/wireguard >/dev/null 2>&1 || \
+               ip netns exec "$ns_file" link show wg-type >/dev/null 2>&1; then
+                : # Active session with real WireGuard interface, leave it alone
+            else
+                stale_ns+=("$ns_file")
+            fi
         else
             # Owner died but NS remains -> LEAKED
             stale_ns+=("$ns_file")
@@ -443,7 +502,7 @@ fi
 
 NS_NAME="wg-$(basename "$CONF_PATH" .conf)-$$"
 WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
-trap 'cleanup_tracker; cleanup_host_bridge' EXIT INT TERM
+trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link' EXIT INT TERM
 
 echo "[=== Starting session: $NS_NAME ===]" >&2
 echo "[Config: ${CONF_PATH}]" >&2
@@ -471,7 +530,33 @@ if ! ip netns list | grep -q "^${NS_NAME}"; then
 fi
 echo "[Namespace created successfully]" >&2
 
-# 0b. Setup host bridge (veth pair → wlan0) — NEEDED BEFORE wg-quick
+# 0b. Backup HOST /etc/resolv.conf BEFORE any namespace operations
+#     On systemd-resolved, resolv.conf in ns may symlink to host → bootstrap would corrupt it.
+#     We save the ORIGINAL before anything writes to namespace.
+if [ -f /etc/resolv.conf ]; then
+    # Detect if resolv.conf has been corrupted by previous bootstrap runs
+    # (contains only 8.8.8.8 and 1.1.1.1 with no search domains or additional servers)
+    _resolvereal_dns=$(grep -c 'nameserver' /etc/resolv.conf 2>/dev/null || echo "0")
+    if [ "$_resolvereal_dns" -le 2 ] && ! grep -q 'search \|domain \|systemd-resolved\|resolvectl\|127\.0\.0\.53\|192\.168' /etc/resolv.conf 2>/dev/null; then
+        echo "[WARN] /etc/resolv.conf appears corrupted by previous bootstrap — attempting auto-restore" >&2
+        if [ -f /run/systemd/resolve/resolv.conf ]; then
+            cp /run/systemd/resolve/resolv.conf "${WORKDIR}/dns.bak"
+            echo "[Auto-restored from /run/systemd/resolve/resolv.conf]" >&2
+        elif [ -f /run/systemd/networkd/resolv.conf ]; then
+            cp /run/systemd/networkd/resolv.conf "${WORKDIR}/dns.bak"
+            echo "[Auto-restored from /run/systemd/networkd/resolv.conf]" >&2
+        else
+            # Worst case: write minimal known-good DNS
+            printf "# Managed by wireguard-shell (auto-recovery)\nnameserver 192.168.66.53\nnameserver 8.8.8.8\nnameserver 1.1.1.1\nsearch home\n" > "${WORKDIR}/dns.bak"
+            echo "[Used fallback DNS config]" >&2
+        fi
+    else
+        cp /etc/resolv.conf "${WORKDIR}/dns.bak"
+        echo "[Host DNS backup saved]" >&2
+    fi
+fi
+
+# 0c. Setup host bridge (veth pair → wlan0) — NEEDED BEFORE wg-quick
 #     Without this, packets to the WG endpoint have nowhere to go.
 setup_host_bridge || {
     echo "[Error] Host bridge setup failed — cannot reach WG endpoint" >&2
@@ -479,7 +564,16 @@ setup_host_bridge || {
     exit 1
 }
 
-# 0c. Bootstrap DNS so wg-quick's helper can resolve peers
+# 0d. Ensure namespace /etc/resolv.conf is NOT a symlink to host file.
+#     On systemd-resolved it points to /run/systemd/resolve/*.conf.
+#     Remove the symlink so bootstrap creates an isolated regular file.
+_ns_resolv_is_link=$(ip netns exec "$NS_NAME" readlink /etc/resolv.conf 2>/dev/null || echo "")
+if [ -n "$_ns_resolv_is_link" ]; then
+    echo "[Namespace resolv.conf is a symlink → isolating]" >&2
+    ip netns exec "$NS_NAME" rm -f /etc/resolv.conf
+fi
+
+# 0e. Bootstrap DNS so wg-quick's helper can resolve peers
 bootstrap_namespace_dns
 
 # Pre-wg-quick diagnostic — verify eth0 is up with IP BEFORE wg-quick
@@ -517,10 +611,6 @@ ip -n "$NS_NAME" route add default via 172.20.0.1 dev eth0 && \
 echo "  routes: $(ip -n "$NS_NAME" route show 2>&1 | tr '\n' ' ')" >&2
 
 # Restore original DNS (wg-quick overwrote resolv.conf with WG-only DNS)
-if [ -f /etc/resolv.conf ]; then
-    cp /etc/resolv.conf "${WORKDIR}/dns.bak"
-    echo "[DNS backup saved]" >&2
-fi
 restore_namespace_dns
 
 # 3. Equipment Link Setup (separate VETH pair — additional to bridge)
@@ -542,10 +632,15 @@ echo "[==========================]" >&2
 # 4. Launch Shell inside namespace
 echo "[=== Entering interactive shell ===]" >&2
 exec env WG_WORKDIR="$WORKDIR" ip netns exec "$NS_NAME" sh -c '
-    # Restore DNS one last time right before shell starts (belt-and-suspenders)
-    if [ -n "${WG_WORKDIR:-}" ] && [ -f "${WG_WORKDIR}/dns.bak" ]; then
-        cp "${WG_WORKDIR}/dns.bak" /etc/resolv.conf
-    fi
+    # Restore DNS using fallback chain (fixes H2: no silent broken DNS)
+    dns_restore() {
+        local _workdir="${1:-}"
+        [ -n "${_workdir}" ] && [ -f "${_workdir}/dns.bak" ] && cp "${_workdir}/dns.bak" /etc/resolv.conf 2>/dev/null && return 0
+        [ -n "${_workdir}" ] && [ -f "${_workdir}/resolv.bootstrap" ] && cp "${_workdir}/resolv.bootstrap" /etc/resolv.conf 2>/dev/null && return 0
+        printf "nameserver 8.8.8.8\nnameserver 1.1.1.1\n" > /etc/resolv.conf 2>/dev/null || true
+    }
+    
+    dns_restore "${WG_WORKDIR:-}"
 
     PS1="\[01;32m\]wg:\[00m\] \w \$ "
 
