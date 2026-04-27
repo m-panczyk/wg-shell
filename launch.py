@@ -400,6 +400,14 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 
 # ── Namespace helpers ─────────────────────────────────────────────────
 
+def _refresh_tui(stdscr) -> None:
+    """Przywróć TUI po wyjściu z sesji (child process mógł zostawić terminal w stanie fullscreen)."""
+    curses.endwin()
+    stdscr.clear()
+    stdscr.refresh()
+    curses.doupdate()
+
+
 def launch_session(cfg: WgConfig, stdscr) -> str:
     """Launch wg-ns.sh via subprocess. Returns error message or '' on success.
     
@@ -415,17 +423,21 @@ def launch_session(cfg: WgConfig, stdscr) -> str:
 
     try:
         proc = subprocess.run(cmd, stdout=None, stderr=None)  # inherit from parent
-        if proc.returncode == 0:
-            return ""  # user finished their namespace session
-        else:
-            # Exit code non-zero — show error in TUI status bar
-            return f"Session exited with code {proc.returncode}"
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied running wg-ns.sh (check sudoers config)"
     except Exception as exc:
         return f"Failed to launch session: {exc}"
+
+    # Always refresh curses state after child process returns — it may have
+    # left the terminal in a non-standard state (e.g. fish/bash clearing).
+    _refresh_tui(stdscr)
+
+    if proc.returncode == 0:
+        return ""  # user finished their namespace session
+    else:
+        return f"Session exited with code {proc.returncode}"
 
 
 def recover_session(ns_name: str, stdscr) -> str:
@@ -436,16 +448,19 @@ def recover_session(ns_name: str, stdscr) -> str:
 
     try:
         proc = subprocess.run(cmd, stdout=None, stderr=None)  # inherit from parent
-        if proc.returncode == 0:
-            return ""  # user finished their recovered session
-        else:
-            return f"Recovery exited with code {proc.returncode}"
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied running wg-ns.sh (check sudoers config)"
     except Exception as exc:
         return f"Failed to recover session: {exc}"
+
+    _refresh_tui(stdscr)
+
+    if proc.returncode == 0:
+        return ""
+    else:
+        return f"Recovery exited with code {proc.returncode}"
 
 
 # ── Main TUI loop ─────────────────────────────────────────────────────
@@ -506,16 +521,18 @@ def tui(stdscr):
             chosen_item = current_items[selected]
 
             if chosen_item is None:
-                # Launch without VPN — use subprocess so errors are catchable
+                # Launch without VPN — try shells with error tracking
                 status = "Launching bare shell..."
-                try:
-                    proc = subprocess.run(["fish"], stdout=None, stderr=None)
-                except FileNotFoundError:
-                    # Try bash as fallback
+                shells_found = False
+                for _shell in ["fish", "bash", "sh"]:
                     try:
-                        subprocess.run(["bash"], stdout=None, stderr=None)
+                        _proc = subprocess.run([_shell], stdout=None, stderr=None)
+                        shells_found = True
+                        break
                     except FileNotFoundError:
-                        subprocess.run(["sh"], stdout=None, stderr=None)
+                        continue
+                if not shells_found:
+                    status = "ERROR: no shell available (fish/bash/sh not found)"
                 continue
 
             elif isinstance(chosen_item, StaleSession):  # Issue #12 fix: typed discriminator
