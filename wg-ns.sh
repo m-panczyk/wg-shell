@@ -434,76 +434,77 @@ if [ "$NO_GC" -eq 0 ]; then
     done
 
     if [ -n "$stale_ns_list" ]; then
-    # Non-interactive mode (stdin not a TTY, e.g. called from Python subprocess): auto-delete stale sessions
-    if [ ! -t 0 ]; then
-        while IFS= read -r ns_entry; do
-            [ -z "$ns_entry" ] && continue
-            ns="${ns_entry##*. }"
-            rm -f "${TRACKER}/${ns}"
-            ip netns del "$ns" 2>/dev/null || true
-            echo "[Auto-removed stale session: $ns]" >&2
-        done <<EOF3
+        # Non-interactive mode (stdin not a TTY, e.g. called from Python subprocess): auto-delete stale sessions
+        if [ ! -t 0 ]; then
+            while IFS= read -r ns_entry; do
+                [ -z "$ns_entry" ] && continue
+                ns="${ns_entry##*. }"
+                rm -f "${TRACKER}/${ns}"
+                ip netns del "$ns" 2>/dev/null || true
+                echo "[Auto-removed stale session: $ns]" >&2
+            done <<EOF3
 $stale_ns_list
 EOF3
-    else
-        echo "[Found stale/leaked sessions:]" >&2
-        printf "\n%s\n" "$stale_ns_list" >&2
-        printf "\nRestore or delete them? [R/d/N] " >&2
-        read RESPONSE
+        else
+            echo "[Found stale/leaked sessions:]" >&2
+            printf "\n%s\n" "$stale_ns_list" >&2
+            printf "\nRestore or delete them? [R/d/N] " >&2
+            read RESPONSE
 
-        case "${RESPONSE%% *}" in
-            R|re|R)
-                # Interactive restore — let user pick which session to recover
-                echo "[Available stale sessions:]" >&2
-                printf "%s\n" "$stale_ns_list" >&2
+            case "${RESPONSE%% *}" in
+                R|re|R)
+                    # Interactive restore — let user pick which session to recover
+                    echo "[Available stale sessions:]" >&2
+                    printf "%s\n" "$stale_ns_list" >&2
 
-                while true; do
-                    printf "Select (number, 'a' for all, 'q' to quit): " >&2
-                    read CHOICE
-                    case "$CHOICE" in
-                        q|Q) echo "[Cancelled]"; exit 1 ;;
-                        a|A)
-                            # Recover all sessions sequentially
-                            while IFS= read -r ns_entry; do
-                                [ -z "$ns_entry" ] && continue
-                                ns="${ns_entry##*. }"
-                                MODE="restore" CONF_PATH="" LINK_IFACE="" NS_NAME="$ns" \
-                                    _do_restore "$ns" || true
-                            done <<EOF2
+                    while true; do
+                        printf "Select (number, 'a' for all, 'q' to quit): " >&2
+                        read CHOICE
+                        case "$CHOICE" in
+                            q|Q) echo "[Cancelled]"; exit 1 ;;
+                            a|A)
+                                # Recover all sessions sequentially
+                                while IFS= read -r ns_entry; do
+                                    [ -z "$ns_entry" ] && continue
+                                    ns="${ns_entry##*. }"
+                                    MODE="restore" CONF_PATH="" LINK_IFACE="" NS_NAME="$ns" \
+                                        _do_restore "$ns" || true
+                                done <<EOF2
 $stale_ns_list
 EOF2
-                            echo "[All stale sessions recovered]" >&2
-                            exit 0
-                            ;;
-                        [0-9]*)
-                            # Find the namespace matching this index from the list
-                            target=$(printf "%s\n" "$stale_ns_list" | sed -n "${CHOICE}p")
-                            if [ -n "$target" ]; then
-                                ns="${target##*. }"
-                                _do_restore "$ns" || true
-                            else
-                                echo "[Invalid selection: $CHOICE]" >&2
-                            fi
-                            exit 0
-                            ;;
-                        *) printf "Invalid. Number, 'a', or 'q': " >&2 ;;
-                    esac
-                done
-                ;;
-            d|D)
-                while IFS= read -r ns_entry; do
-                    [ -z "$ns_entry" ] && continue
-                    ns="${ns_entry##*. }"
-                    rm -f "${TRACKER}/${ns}"
-                    ip netns del "$ns" 2>/dev/null || true
-                    echo "[Removed stale session: $ns]" >&2
-                done <<EOF3
+                                echo "[All stale sessions recovered]" >&2
+                                exit 0
+                                ;;
+                            [0-9]*)
+                                # Find the namespace matching this index from the list
+                                target=$(printf "%s\n" "$stale_ns_list" | sed -n "${CHOICE}p")
+                                if [ -n "$target" ]; then
+                                    ns="${target##*. }"
+                                    _do_restore "$ns" || true
+                                else
+                                    echo "[Invalid selection: $CHOICE]" >&2
+                                fi
+                                exit 0
+                                ;;
+                            *) printf "Invalid. Number, 'a', or 'q': " >&2 ;;
+                        esac
+                    done
+                    ;;
+                d|D)
+                    while IFS= read -r ns_entry; do
+                        [ -z "$ns_entry" ] && continue
+                        ns="${ns_entry##*. }"
+                        rm -f "${TRACKER}/${ns}"
+                        ip netns del "$ns" 2>/dev/null || true
+                        echo "[Removed stale session: $ns]" >&2
+                    done <<EOF3
 $stale_ns_list
 EOF3
-                exit 0
-                ;;
-            *) echo "[Skipping cleanup]"; exit 1 ;;
-        esac
+                    exit 0
+                    ;;
+                *) echo "[Skipping cleanup]"; exit 1 ;;
+            esac
+        fi
     fi
 fi
 
