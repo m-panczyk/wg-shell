@@ -22,8 +22,7 @@ MODE="launch"
 
 # ── Bridge state (namespace → host internet) ─────────────────────────
 # A veth pair connects the namespace to the host's outbound interface.
-#   ns side:  eth0 (arbitrary name) in ${BRIDGE_NET}
-#   host side: vbg-<hash> in ${BRIDGE_NET}  (NAT/masquerade to $OUT_IFACE)
+#   ns side:  veth0 (arbitrary name) in ${BRIDGE_NET}
 #
 # IMPORTANT: Linux interface names are limited to 15 characters.
 # We use md5 truncated to 8 chars to generate unique short names.
@@ -57,7 +56,7 @@ short_name() {
 # external network. Only AllowedIPs routes exist; everything else drops.
 #
 # Architecture:
-#   namespace eth0(172.20.0.x/24) ─veth──► vbg-hash(172.20.0.1/24) wlan0
+#   namespace veth0(172.20.0.x/24) ─veth──► vbg-hash(172.20.0.1/24) → OUT_IFACE
 #                                                 ↑ NAT/masquerade
 #   ns routes: AllowedIPs → tun0, everything else → default gw 172.20.0.1
 
@@ -71,41 +70,47 @@ setup_host_bridge() {
 
     # Generate unique, ≤13-char interface name (Linux max is 15)
     BRIDGE_HOST_IFACE=$(short_name "vbg" "$NS_NAME")
-    echo "[Setting up host bridge: veth pair $BRIDGE_HOST_IFACE ↔ ns eth0]" >&2
+    
+    # Aggressively clean any leftover veth from previous failed runs
+    ip link del "$BRIDGE_HOST_IFACE" 2>/dev/null || true
+    
+    echo "[Setting up host bridge: veth pair $BRIDGE_HOST_IFACE ↔ ns veth0]" >&2
     echo "[Outbound interface: $OUT_IFACE (default gateway)]" >&2
 
     # 1. Create the veth pair
-    if ! ip link add "$BRIDGE_HOST_IFACE" type veth peer name "eth0"; then
-        echo "[Error] Failed to create veth bridge pair." >&2
-        return 1
+    if ! ip link add "$BRIDGE_HOST_IFACE" type veth peer name "veth0"; then
+        # Try removing stale ns-side veth0 too, then retry
+        ip -n "$NS_NAME" link del veth0 2>/dev/null || true
+        if ! ip link add "$BRIDGE_HOST_IFACE" type veth peer name "veth0"; then
+            echo "[Error] Failed to create veth bridge pair." >&2
+            return 1
+        fi
     fi
-    echo "  [veth created: $BRIDGE_HOST_IFACE@if? ↔ eth0@if?]" >&2
+    echo "  [veth created: $BRIDGE_HOST_IFACE@if? ↔ veth0@if?]" >&2
 
     # 2. Move namespace-side end into the network namespace
-    if ! ip link set "eth0" netns "$NS_NAME"; then
+    if ! ip link set "veth0" netns "$NS_NAME"; then
         echo "[Error] Failed to move veth into namespace." >&2
         ip link del "$BRIDGE_HOST_IFACE" 2>/dev/null || true
         return 1
     fi
     echo "  [veth moved into namespace $NS_NAME]" >&2
 
-    # 3. Configure NAMESPACE side: bring eth0 UP with IP
+    # 3. Configure NAMESPACE side: bring veth0 UP with IP
     # This is CRITICAL — without it, the interface stays DOWN and no
     # traffic can flow through the bridge to reach the WG endpoint.
-    ip -n "$NS_NAME" addr add "172.20.0.2/24" dev eth0 2>&1 && \
-        echo "  [ns: added IP 172.20.0.2/24 to eth0]" || {
-            echo "[Warning] Could not set IP on ns eth0 (may already exist)" >&2
+    ip -n "$NS_NAME" addr add "172.20.0.2/24" dev veth0 2>&1 && \
+        echo "  [ns: added IP 172.20.0.2/24 to veth0]" || {
+            echo "[Warning] Could not set IP on ns veth0 (may already exist)" >&2
         }
-    ip -n "$NS_NAME" link set eth0 up 2>&1 && \
-        echo "  [ns: brought eth0 UP]" || {
-            echo "[Error] Failed to bring eth0 UP inside namespace!" >&2
-            return 1
+    ip -n "$NS_NAME" link set veth0 up 2>&1 && \
+        echo "  [ns: brought veth0 UP]" || {
+            echo "[Error] Failed to bring veth0 UP inside namespace!" >&2
         }
     # Verify
-    echo "  [ns eth0 status: $(ip -n "$NS_NAME" link show eth0 | head -1)]" >&2
-
+    echo "  [ns veth0 status: $(ip -n "$NS_NAME" link show veth0 | head -1)]" >&2
     # Add default route through bridge (needed BEFORE wg-quick so it can resolve peers via DNS)
-    ip -n "$NS_NAME" route add default via 172.20.0.1 dev eth0 2>&1 && \
+    ip -n "$NS_NAME" route add default via 172.20.0.1 dev veth0 2>&1 && \
         echo "  [ns: default route added via 172.20.0.1]" || {
             echo "[Warning] Could not set default route for DNS resolution" >&2
         }
@@ -132,7 +137,7 @@ setup_host_bridge() {
     iptables -C FORWARD -i "$BRIDGE_HOST_IFACE" -o "$OUT_IFACE" -j ACCEPT 2>/dev/null || \
         iptables -A FORWARD -i "$BRIDGE_HOST_IFACE" -o "$OUT_IFACE" -j ACCEPT
 
-    echo "[Host bridge ready: ns eth0 in ${BRIDGE_NET}, host gw=172.20.0.1 on $OUT_IFACE]" >&2
+     echo "[Host bridge ready: ns veth0 in ${BRIDGE_NET}, host gw=172.20.0.1 on $OUT_IFACE]" >&2
 }
 
 cleanup_host_bridge() {
@@ -140,7 +145,7 @@ cleanup_host_bridge() {
         echo "[Cleaning up host bridge: $BRIDGE_HOST_IFACE]" >&2
 
         # Remove namespace-side interface (must exist in namespace)
-        ip netns exec "$NS_NAME" ip link del eth0 2>/dev/null || true
+        ip netns exec "$NS_NAME" ip link del veth0 2>/dev/null || true
 
         # Remove NAT/forwarding rules using the DYNAMIC OUT_IFACE (fixes C2)
         # Only tries the actual outbound interface, not hardcoded names
@@ -328,16 +333,18 @@ setup_veth_link() {
 # ── Argument Parsing ─────────────────────────────────────────────────
 
 if [ $# -lt 1 ]; then
-    echo "[Error] Usage: wg-ns.sh <config.conf> [--link <interface>] [--mode restore]" >&2
+    echo "[Error] Usage: wg-ns.sh <config.conf> [--link <interface>] [--mode restore|exec] [--cmd <command>]" >&2
     exit 1
 fi
 CONF_PATH="$1"
 shift
 
+EXEC_CMD=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --link) LINK_IFACE="${2:-}"; shift 2 ;;
         --mode) MODE="${2:-launch}"; shift 2 ;;
+        --cmd) EXEC_CMD="${2:-}"; shift 2 ;;
         *) echo "[Error] Unknown argument: $1"; exit 1 ;;
     esac
 done
@@ -476,6 +483,100 @@ EOF3
     esac
 fi
 
+# ── Exec Mode — setup ns + WG, run a single command, then cleanup ────
+if [ "$MODE" = "exec" ]; then
+    NS_NAME="wg-$(basename "$CONF_PATH" .conf)-$$"
+    WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
+    
+    # Ensure EXIT trap runs even though we don't exec shell
+    trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link' EXIT INT TERM
+    
+    echo "[=== Exec mode: $NS_NAME ===]" >&2
+    echo "[Config: ${CONF_PATH}]" >&2
+    echo "[Command: ${EXEC_CMD}]" >&2
+    
+    mkdir -p "$WORKDIR"
+    
+    # 0. Create the network namespace
+    if ! ip netns add "$NS_NAME"; then
+        echo "[Error] Failed to create namespace '${NS_NAME}'." >&2; exit 1
+    fi
+    
+    # 0b. Backup HOST /etc/resolv.conf
+    if [ -f /etc/resolv.conf ]; then
+        _resolvereal_dns=$(grep -c 'nameserver' /etc/resolv.conf 2>/dev/null || echo "0")
+        if [ "$_resolvereal_dns" -le 2 ] && ! grep -q 'search \\\|domain \\\|systemd-resolved\|resolvectl\|127\.0\.0\.53\|192\.168' /etc/resolv.conf 2>/dev/null; then
+            if [ -f /run/systemd/resolve/resolv.conf ]; then
+                cp /run/systemd/resolve/resolv.conf "${WORKDIR}/dns.bak"
+            elif [ -f /run/systemd/networkd/resolv.conf ]; then
+                cp /run/systemd/networkd/resolv.conf "${WORKDIR}/dns.bak"
+            else
+                printf "# Managed by wireguard-shell\nnameserver 192.168.66.53\nnameserver 8.8.8.8\nnameserver 1.1.1.1\nsearch home\n" > "${WORKDIR}/dns.bak"
+            fi
+        else
+            cp /etc/resolv.conf "${WORKDIR}/dns.bak"
+        fi
+    fi
+    
+     # 0c. Host bridge — first ensure ns veth0 is clean (fixes stale interfaces)
+    ip -n "$NS_NAME" link del veth0 2>/dev/null || true
+    
+    if ! setup_host_bridge; then
+        echo "[Error] Host bridge failed." >&2; ip netns del "$NS_NAME" 2>/dev/null; exit 1
+    fi
+    
+    # 0d. Isolate resolv.conf symlink
+    _ns_resolv_is_link=$(ip netns exec "$NS_NAME" readlink /etc/resolv.conf 2>/dev/null || echo "")
+    if [ -n "$_ns_resolv_is_link" ]; then
+        ip netns exec "$NS_NAME" rm -f /etc/resolv.conf
+    fi
+    
+    # 0e. Bootstrap DNS
+    bootstrap_namespace_dns
+    
+    # 1. Start WireGuard
+    if ! ip netns exec "$NS_NAME" wg-quick up "$CONF_PATH"; then
+        echo "[Error] Failed to start WireGuard." >&2; ip netns del "$NS_NAME" 2>/dev/null; exit 1
+    fi
+    echo "[WireGuard interface is up]" >&2
+    
+     # Re-configure bridge veth0 after wg-quick
+    ip -n "$NS_NAME" link set veth0 up 2>&1 || { echo "[Error] Failed to bring veth0 UP!" >&2; ip netns del "$NS_NAME"; exit 1; }
+    
+    # Fix routes: remove stale default, add bridge default
+    ip -n "$NS_NAME" route del default 2>/dev/null || true
+    ip -n "$NS_NAME" route add default via 172.20.0.1 dev veth0 && \
+        echo "  default route set: via 172.20.0.1 (bridge)" >&2 || {
+        echo "[Error] Failed to set default route!" >&2; ip netns del "$NS_NAME"; exit 1
+    }
+    
+    # Restore original DNS
+    restore_namespace_dns
+    
+    # Equipment link if requested
+    if [ -n "$LINK_IFACE" ]; then
+        setup_veth_link || echo "[Warning] Equipment link failed, continuing]" >&2
+    fi
+    
+    # Write tracker so GC knows about it (even for exec mode)
+    { echo "PARENT_PID=$$"; echo "CONF=$CONF_PATH"; [ -n "$LINK_IFACE" ] && echo "LINK=$LINK_IFACE"; } > "${TRACKER}/${NS_NAME}"
+    
+    # === Run the command inside the namespace ===
+    echo "[=== Running: ${EXEC_CMD} ===]" >&2
+    EXIT_CODE=0
+    ip netns exec "$NS_NAME" sh -c "$EXEC_CMD" 2>&1 || EXIT_CODE=$?
+    
+    echo "[Command exited with code: ${EXIT_CODE}]" >&2
+    
+    # Cleanup — remove namespace, bridge interfaces, tracker file
+    ip netns del "$NS_NAME" 2>/dev/null || true
+    cleanup_tracker
+    cleanup_host_bridge
+    cleanup_veth_link
+    
+    exit $EXIT_CODE
+fi
+
 # ── Mode: Restore (Attach to existing leaked session) ────────────────
 if [ "$MODE" = "restore" ]; then
     for entry in "${TRACKER}"/*; do
@@ -570,6 +671,8 @@ fi
 
 # 0c. Setup host bridge (veth pair → wlan0) — NEEDED BEFORE wg-quick
 #     Without this, packets to the WG endpoint have nowhere to go.
+# First ensure ns veth0 is clean from any leftover state.
+ip -n "$NS_NAME" link del veth0 2>/dev/null || true
 setup_host_bridge || {
     echo "[Error] Host bridge setup failed — cannot reach WG endpoint" >&2
     ip netns del "$NS_NAME" 2>/dev/null || true
@@ -588,7 +691,7 @@ fi
 # 0e. Bootstrap DNS so wg-quick's helper can resolve peers
 bootstrap_namespace_dns
 
-# Pre-wg-quick diagnostic — verify eth0 is up with IP BEFORE wg-quick
+# Pre-wg-quick diagnostic — verify veth0 is up with IP BEFORE wg-quick
 echo "[=== Pre-wg-quick diagnostics ===]" >&2
 ip -n "$NS_NAME" link show 2>&1 >&2 || true
 ip -n "$NS_NAME" addr show 2>&1 >&2 || true
@@ -605,17 +708,16 @@ if ! ip netns exec "$NS_NAME" wg-quick up "$CONF_PATH"; then
 fi
 echo "[WireGuard interface is up]" >&2
 
-# After wg-quick, re-configure bridge eth0 (wg-quick may have reset it)
+# After wg-quick, re-configure bridge veth0 (wg-quick may have reset it)
 echo "[Re-configuring bridge interface in namespace]" >&2
-ip -n "$NS_NAME" link set eth0 up 2>&1 || { echo "[Error] Failed to bring eth0 UP!" >&2; ip netns del "$NS_NAME" 2>/dev/null; exit 1; }
-echo "  eth0 link state: $(ip -n "$NS_NAME" link show eth0 2>&1 | grep -o 'state [A-Z]*')" >&2
-ip -n "$NS_NAME" addr add "172.20.0.2/24" dev eth0 2>/dev/null || true
-echo "  eth0 addresses: $(ip -n "$NS_NAME" addr show dev eth0 2>&1 | grep inet | tr '\n' ' ')" >&2
+  ip -n "$NS_NAME" link set veth0 up 2>&1 || { echo "[Error] Failed to bring veth0 UP!" >&2; ip netns del "$NS_NAME" 2>/dev/null; exit 1; }
+echo "  veth0 link state: $(ip -n "$NS_NAME" link show veth0 2>&1 | grep -o 'state [A-Z]*')" >&2
+echo "  veth0 addresses: $(ip -n "$NS_NAME" addr show dev veth0 2>&1 | grep inet | tr '\n' ' ')" >&2
 
 # Remove stale default route (wg-quick may have added WG-specific ones)
 ip -n "$NS_NAME" route del default 2>/dev/null || true
 # Add default route through bridge for all non-WG traffic
-ip -n "$NS_NAME" route add default via 172.20.0.1 dev eth0 && \
+ip -n "$NS_NAME" route add default via 172.20.0.1 dev veth0 && \
     echo "  default route set: via 172.20.0.1 (bridge)" >&2 || {
         echo "[Error] Failed to set default route in namespace!" >&2
         ip netns del "$NS_NAME" 2>/dev/null; exit 1
