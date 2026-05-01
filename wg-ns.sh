@@ -386,10 +386,17 @@ _do_restore() {
 }
 
 # ── Garbage Collection (Stale Session Sweep) ─────────────────────────
-# Skipped in restore mode — user already knows which session to attach to.
-# Also auto-deletes stale sessions if stdin is not a TTY (called from Python).
+# Only runs when explicitly requested via --mode gc or WG_NS_GC=1 env var.
+# No longer auto-deletes in non-TTY mode — the TUI/Python decides what to do.
 
-if [ "$NO_GC" -eq 0 ]; then
+if [ "${WG_NS_GC:-0}" = "1" ]; then
+    # Explicit GC requested (e.g., from launch.py subprocess)
+    : # MODE stays as-is; gc block below runs regardless of MODE value
+elif [ "$MODE" != "gc" ]; then
+    MODE=""  # disable mode-specific logic, fall through to launch path only
+fi
+
+if [ "${WG_NS_GC:-0}" = "1" ] || ([ -n "$MODE" ] && [ "$MODE" = "gc" ]) && [ "$NO_GC" != "1" ]; then
     mkdir -p "$TRACKER"
 
     # Use an array instead of space-delimited string (fixes Issue #5/9: word-splitting safety)
@@ -604,36 +611,26 @@ fi
 
 # ── Mode: Restore (Attach to existing leaked session) ────────────────
 if [ "$MODE" = "restore" ]; then
-    for entry in "${TRACKER}"/*; do
-        [ -f "$entry" ] || continue
-        ns_file=$(basename "$entry")
+    # CONF_PATH holds the namespace name (first positional arg, consumed at parse time)
+    _target_ns="${CONF_PATH}"
+    if [ -z "$_target_ns" ]; then
+        echo "[Error] No namespace name specified for restore." >&2
+        exit 1
+    fi
 
-        # Check if namespace actually exists
-        if ip netns list | grep -q "^${ns_file}"; then
-            NS_NAME="$ns_file"
+    _tracker_file="${TRACKER}/${_target_ns}"
+    if [ ! -f "$_tracker_file" ]; then
+        echo "[Error] Tracker file not found for session: ${_target_ns}" >&2
+        exit 1
+    fi
 
-            # Update PARENT_PID while preserving existing CONF/LINK metadata (Issue #17)
-            _existing_conf=$(grep "^CONF=" "$entry" 2>/dev/null || true)
-            _existing_link=$(grep "^LINK=" "$entry" 2>/dev/null || true)
-            { echo "PARENT_PID=$$"; [ -n "$_existing_conf" ] && echo "$_existing_conf"; [ -n "$_existing_link" ] && echo "$_existing_link"; } > "$entry"
+    # Check if namespace actually exists on the system
+    if ! ip netns list | grep -q "^${_target_ns}$"; then
+        echo "[Error] Namespace '${_target_ns}' does not exist. Cannot restore." >&2
+        exit 1
+    fi
 
-            WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
-            echo "[Attached to existing session: ${NS_NAME}] (CONF=${_existing_conf#CONF=} LINK=${_existing_link#LINK=:-none})" >&2
-
-            exec ip netns exec "$NS_NAME" sh -c '
-                PS1="\[01;32m\]wg(recovered):\[00m\] \w \$ "
-                if command -v fish >/dev/null 2>&1; then
-                    exec fish
-                elif command -v bash >/dev/null 2>&1; then
-                    exec bash
-                else
-                    exec sh
-                fi
-            '
-        fi
-    done
-    echo "[Error] No active session found to restore." >&2
-    exit 1
+    _do_restore "$_target_ns" || exit 1
 fi
 
 # ── Setup: New Session (Launch Mode) ─────────────────────────────────

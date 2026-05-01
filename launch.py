@@ -131,47 +131,91 @@ def _detail_lines(cfg: WgConfig) -> list[str]:
 def get_stale_sessions() -> list[StaleSession]:
     """Returns [StaleSession] for orphaned sessions.
     
-    Caches `ip netns list` result outside the loop (fixes Issue #11: O(n*m) → O(n+m)).
-    Loads CONF metadata from tracker files for session context (Issue #17).
+    Detects two kinds of orphaning:
+      1) Tracker file exists but namespace is gone (orphaned tracker)
+      2) Namespace exists but no tracker file (orphaned namespace, e.g. from crash)
     """
-    if not TRACKER_DIR.exists():
-        return []
+    stale = []
+    
+    # ── Pass 1: Check all tracker files — find ones with missing namespaces ──
+    if TRACKER_DIR.exists():
+        result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
+        existing_ns_names: set[str] = set()
+        for ns_line in result.stdout.strip().split("\n"):
+            ns_line = ns_line.strip()
+            if ns_line:
+                name = ns_line.split("(")[0].strip()
+                existing_ns_names.add(name)
 
-    # Cache ip netns list once — Issue #11 fix
+        for entry in sorted(TRACKER_DIR.iterdir()):
+            if not entry.is_file():
+                continue
+            ns_name = entry.name
+            if "veth" in ns_name:
+                continue
+
+            # Namespace missing but tracker exists → orphaned tracker
+            if ns_name not in existing_ns_names:
+                config_path: Path | None = None
+                pid_line = entry.read_text().strip()
+                for line in pid_line.split("\n"):
+                    stripped = line.strip()
+                    if stripped.startswith("CONF="):
+                        conf_file = stripped[5:]
+                        if conf_file and (CONFIGS_DIR / conf_file).is_file():
+                            config_path = CONFIGS_DIR / conf_file
+                        break
+                stale.append(StaleSession(ns_name=ns_name, config_path=config_path))
+                continue
+
+            # Namespace exists — check if PID owner is alive
+            pid_line = entry.read_text().strip()
+            parent_pid: str | None = None
+            for line in pid_line.split("\n"):
+                stripped = line.strip()
+                if stripped.startswith("PARENT_PID="):
+                    parent_pid = stripped[11:]
+                    break
+
+            is_alive = False
+            if parent_pid:
+                try:
+                    os.kill(int(parent_pid), 0)
+                    is_alive = True
+                except (OSError, ValueError):
+                    is_alive = False
+
+            # Namespace exists but PID owner dead → stale session
+            if not is_alive:
+                config_path: Path | None = None
+                for line in pid_line.split("\n"):
+                    stripped = line.strip()
+                    if stripped.startswith("CONF="):
+                        conf_file = stripped[5:]
+                        if conf_file and (CONFIGS_DIR / conf_file).is_file():
+                            config_path = CONFIGS_DIR / conf_file
+                        break
+                stale.append(StaleSession(ns_name=ns_name, config_path=config_path))
+
+    # ── Pass 2: Check for namespaces with no tracker file ──
     result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-    existing_ns_names = set()
+    all_ns_names: set[str] = set()
     for ns_line in result.stdout.strip().split("\n"):
         ns_line = ns_line.strip()
         if ns_line:
-            # ip netns list output format: "name (id: X)" or just "name"
             name = ns_line.split("(")[0].strip()
-            existing_ns_names.add(name)
+            all_ns_names.add(name)
 
-    stale = []
-    for entry in sorted(TRACKER_DIR.iterdir()):
-        if not entry.is_file():
-            continue
-        ns_name = entry.name
-        if "veth" in ns_name:
-            continue
+    tracker_ns_names: set[str] = set()
+    if TRACKER_DIR.exists():
+        for entry in TRACKER_DIR.iterdir():
+            if entry.is_file() and "veth" not in entry.name:
+                tracker_ns_names.add(entry.name)
 
-        # Check if this namespace actually exists on the system
-        if ns_name not in existing_ns_names:
-            continue
+    orphaned = all_ns_names - tracker_ns_names
+    for ns_name in sorted(orphaned):
+        stale.append(StaleSession(ns_name=ns_name))
 
-        pid_line = entry.read_text().strip()
-
-        # Load CONF metadata from tracker (Issue #17 integration)
-        config_path: Path | None = None
-        for line in pid_line.split("\n"):
-            stripped = line.strip()
-            if stripped.startswith("CONF="):
-                conf_file = stripped[5:]
-                if conf_file and (CONFIGS_DIR / conf_file).is_file():
-                    config_path = CONFIGS_DIR / conf_file
-                break
-
-        stale.append(StaleSession(ns_name=ns_name, config_path=config_path))
     return stale
 
 
@@ -424,6 +468,22 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 
     key = stdscr.getch()
     if key in (ord("y"), ord("Y")):
+        # Clean up any stale sessions associated with this config
+        rel = cfg.rel_path
+        if TRACKER_DIR.exists():
+            for entry in TRACKER_DIR.iterdir():
+                if not entry.is_file() or "veth" in entry.name:
+                    continue
+                try:
+                    content = entry.read_text().strip()
+                    for line in content.split("\n"):
+                        stripped = line.strip()
+                        if stripped.startswith("CONF=") and stripped[5:] == rel:
+                            ns_name = entry.name
+                            subprocess.run(["ip", "netns", "del", ns_name], capture_output=True)
+                            entry.unlink()
+                except Exception:
+                    pass  # Skip entries we can't read/parse
         shutil.rmtree(cfg.path.parent)
         return f"Deleted {cfg.rel_path}"
     return ""
