@@ -340,14 +340,21 @@ CONF_PATH="$1"
 shift
 
 EXEC_CMD=""
+NO_GC=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --link) LINK_IFACE="${2:-}"; shift 2 ;;
         --mode) MODE="${2:-launch}"; shift 2 ;;
         --cmd) EXEC_CMD="${2:-}"; shift 2 ;;
+        --no-gc) NO_GC=1; shift ;;
         *) echo "[Error] Unknown argument: $1"; exit 1 ;;
     esac
 done
+
+# Skip GC entirely when restoring a specific session (user already knows which one)
+if [ "$MODE" = "restore" ]; then
+    NO_GC=1
+fi
 
 # ── Restore Helper — attach to an existing namespace shell ────────────
 # Reads metadata from tracker, updates PARENT_PID (preserving CONF/LINK), then execs.
@@ -379,50 +386,54 @@ _do_restore() {
 }
 
 # ── Garbage Collection (Stale Session Sweep) ─────────────────────────
-mkdir -p "$TRACKER"
+# Skipped in restore mode — user already knows which session to attach to.
+# Also auto-deletes stale sessions if stdin is not a TTY (called from Python).
 
-# Use an array instead of space-delimited string (fixes Issue #5/9: word-splitting safety)
-# Track stale namespaces using newline-delimited list (POSIX compatible)
-stale_ns_list=""
-ns_counter=0
-for entry in "${TRACKER}"/*; do
-    [ -f "$entry" ] || continue
+if [ "$NO_GC" -eq 0 ]; then
+    mkdir -p "$TRACKER"
 
-    ns_file=$(basename "$entry")
+    # Use an array instead of space-delimited string (fixes Issue #5/9: word-splitting safety)
+    # Track stale namespaces using newline-delimited list (POSIX compatible)
+    stale_ns_list=""
+    ns_counter=0
+    for entry in "${TRACKER}"/*; do
+        [ -f "$entry" ] || continue
 
-    # Skip helper files or veth sub-entries
-    case "$ns_file" in *veth*|*.pid*) continue ;; esac
+        ns_file=$(basename "$entry")
 
-    parent_pid=$(cat "$entry" 2>/dev/null || echo "")
+        # Skip helper files or veth sub-entries
+        case "$ns_file" in *veth*|*.pid*) continue ;; esac
 
-    # Does the namespace still exist on the system?
-    if ip netns list | grep -q "^${ns_file}"; then
+        parent_pid=$(cat "$entry" 2>/dev/null || echo "")
 
-        # Is the owner process still alive?
-        if [ -n "$parent_pid" ] && kill -0 "$parent_pid" 2>/dev/null; then
-            # Double-check: namespace actually has WireGuard interface (fixes H5: PID recycling false positive)
-            # A recycled PID would match kill -0 but the old wg interfaces wouldn't exist in the new process's context
-            if ip netns exec "$ns_file" ls /proc/1/net/wireguard >/dev/null 2>&1 || \
-               ip netns exec "$ns_file" link show wg-type >/dev/null 2>&1; then
-                : # Active session with real WireGuard interface, leave it alone
+        # Does the namespace still exist on the system?
+        if ip netns list | grep -q "^${ns_file}"; then
+
+            # Is the owner process still alive?
+            if [ -n "$parent_pid" ] && kill -0 "$parent_pid" 2>/dev/null; then
+                # Double-check: namespace actually has WireGuard interface (fixes H5: PID recycling false positive)
+                # A recycled PID would match kill -0 but the old wg interfaces wouldn't exist in the new process's context
+                if ip netns exec "$ns_file" ls /proc/1/net/wireguard >/dev/null 2>&1 || \
+                   ip netns exec "$ns_file" link show wg-type >/dev/null 2>&1; then
+                    : # Active session with real WireGuard interface, leave it alone
+                else
+                    ns_counter=$((ns_counter + 1))
+                    stale_ns_list="${stale_ns_list:+${stale_ns_list}
+}${ns_counter}. ${ns_file}"
+                fi
             else
+                # Owner died but NS remains -> LEAKED
                 ns_counter=$((ns_counter + 1))
                 stale_ns_list="${stale_ns_list:+${stale_ns_list}
 }${ns_counter}. ${ns_file}"
             fi
         else
-            # Owner died but NS remains -> LEAKED
-            ns_counter=$((ns_counter + 1))
-            stale_ns_list="${stale_ns_list:+${stale_ns_list}
-}${ns_counter}. ${ns_file}"
+            # Namespace is gone but tracker entry exists -> clean up orphaned file
+            rm -f "$entry" 2>/dev/null || true
         fi
-    else
-        # Namespace is gone but tracker entry exists -> clean up orphaned file
-        rm -f "$entry" 2>/dev/null || true
-    fi
-done
+    done
 
-if [ -n "$stale_ns_list" ]; then
+    if [ -n "$stale_ns_list" ]; then
     # Non-interactive mode (stdin not a TTY, e.g. called from Python subprocess): auto-delete stale sessions
     if [ ! -t 0 ]; then
         while IFS= read -r ns_entry; do
