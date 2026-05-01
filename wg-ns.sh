@@ -375,7 +375,9 @@ _do_restore() {
 mkdir -p "$TRACKER"
 
 # Use an array instead of space-delimited string (fixes Issue #5/9: word-splitting safety)
-stale_ns=()
+# Track stale namespaces using newline-delimited list (POSIX compatible)
+stale_ns_list=""
+ns_counter=0
 for entry in "${TRACKER}"/*; do
     [ -f "$entry" ] || continue
 
@@ -397,11 +399,15 @@ for entry in "${TRACKER}"/*; do
                ip netns exec "$ns_file" link show wg-type >/dev/null 2>&1; then
                 : # Active session with real WireGuard interface, leave it alone
             else
-                stale_ns+=("$ns_file")
+                ns_counter=$((ns_counter + 1))
+                stale_ns_list="${stale_ns_list:+${stale_ns_list}
+}${ns_counter}. ${ns_file}"
             fi
         else
             # Owner died but NS remains -> LEAKED
-            stale_ns+=("$ns_file")
+            ns_counter=$((ns_counter + 1))
+            stale_ns_list="${stale_ns_list:+${stale_ns_list}
+}${ns_counter}. ${ns_file}"
         fi
     else
         # Namespace is gone but tracker entry exists -> clean up orphaned file
@@ -409,40 +415,42 @@ for entry in "${TRACKER}"/*; do
     fi
 done
 
-if [ ${#stale_ns[@]} -gt 0 ]; then
-    echo "[Found stale/leaked sessions:${stale_ns[*]}]" >&2
+if [ -n "$stale_ns_list" ]; then
+    echo "[Found stale/leaked sessions:]" >&2
+    printf "\n%s\n" "$stale_ns_list" >&2
     printf "\nRestore or delete them? [R/d/N] " >&2
     read RESPONSE
 
     case "${RESPONSE%% *}" in
         R|re|R)
-            # Issue #6: Interactive restore — let user pick which session to recover
+            # Interactive restore — let user pick which session to recover
             echo "[Available stale sessions:]" >&2
-            for i in "${!stale_ns[@]}"; do
-                ns="${stale_ns[$i]}"
-                # Read CONF/LINK metadata if available
-                _conf_line=$(grep "^CONF=" "${TRACKER}/${ns}" 2>/dev/null || true)
-                echo "  $((i + 1)). $ns${_conf_line:+" ($_conf_line)"}" >&2
-            done
+            printf "%s\n" "$stale_ns_list" >&2
 
             while true; do
-                printf "Select (number or 'a' for all, 'q' to quit): " >&2
+                printf "Select (number, 'a' for all, 'q' to quit): " >&2
                 read CHOICE
                 case "$CHOICE" in
                     q|Q) echo "[Cancelled]"; exit 1 ;;
                     a|A)
                         # Recover all sessions sequentially
-                        for ns in "${stale_ns[@]}"; do
+                        while IFS= read -r ns_entry; do
+                            [ -z "$ns_entry" ] && continue
+                            ns="${ns_entry##*. }"
                             MODE="restore" CONF_PATH="" LINK_IFACE="" NS_NAME="$ns" \
                                 _do_restore "$ns" || true
-                        done
+                        done <<EOF2
+$stale_ns_list
+EOF2
                         echo "[All stale sessions recovered]" >&2
                         exit 0
                         ;;
                     [0-9]*)
-                        idx=$((CHOICE - 1))
-                        if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#stale_ns[@]}" ]; then
-                            _do_restore "${stale_ns[$idx]}" || true
+                        # Find the namespace matching this index from the list
+                        target=$(printf "%s\n" "$stale_ns_list" | sed -n "${CHOICE}p")
+                        if [ -n "$target" ]; then
+                            ns="${target##*. }"
+                            _do_restore "$ns" || true
                         else
                             echo "[Invalid selection: $CHOICE]" >&2
                         fi
@@ -453,11 +461,15 @@ if [ ${#stale_ns[@]} -gt 0 ]; then
             done
             ;;
         d|D)
-            for ns in "${stale_ns[@]}"; do
+            while IFS= read -r ns_entry; do
+                [ -z "$ns_entry" ] && continue
+                ns="${ns_entry##*. }"
                 rm -f "${TRACKER}/${ns}"
                 ip netns del "$ns" 2>/dev/null || true
                 echo "[Removed stale session: $ns]" >&2
-            done
+            done <<EOF3
+$stale_ns_list
+EOF3
             exit 0
             ;;
         *) echo "[Skipping cleanup]"; exit 1 ;;
