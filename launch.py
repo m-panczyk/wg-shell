@@ -462,99 +462,61 @@ def launch_session(cfg: WgConfig, stdscr, timeout: int = 300) -> str:
         cmd += ["--link", cfg.link_iface]
 
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-        )
+        # NO pipes for interactive sessions — wg-ns.sh needs a real TTY.
+        # stdout/stderr go to the terminal directly (curses already exited).
+        # stdin is inherited so sudo can prompt and the shell gets full TTY access.
+        proc = subprocess.run(cmd, timeout=timeout)
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied running wg-ns.sh (check sudoers config)"
-    except subprocess.TimeoutExpired as e:
+    except subprocess.TimeoutExpired:
         # Child was killed — clean up any stale namespace left behind.
         ns_name = f"wg-{cfg.label}-{os.getpid()}"
         _cleanup_stale_ns(ns_name)
-        stderr_tail = ""
-        if e.stdout:
-            stderr_tail = e.stdout.decode("utf-8", errors="replace")[-200:]
-        elif e.stderr:
-            stderr_tail = e.stderr.decode("utf-8", errors="replace")[-200:]
-        return f"Session timed out after {timeout}s — namespace cleaned up.\n{stderr_tail.strip() if stderr_tail else ''}"
+        return f"Session timed out after {timeout}s — namespace cleaned up."
     except Exception as exc:
         return f"Failed to launch session: {exc}"
 
     _refresh_tui(stdscr)
 
-    # Show any child output in the status bar (never to terminal directly)
-    child_output = ""
-    if proc.stderr:
-        # Take last N bytes of stderr for display
-        err_text = proc.stderr.decode("utf-8", errors="replace")
-        lines = [l for l in err_text.splitlines() if "[" in l]
-        child_output = "\n".join(lines[-10:]) if lines else ""
-
     if proc.returncode == 0:
-        return child_output or ""
+        return ""
     else:
         # On failure, try to detect and clean up stale namespace
         ns_name = f"wg-{cfg.label}-{os.getpid()}"
         _cleanup_stale_ns(ns_name)
-        err_msg = f"Session exited with code {proc.returncode}"
-        if child_output:
-            return f"{err_msg}\n{child_output}"
-        return err_msg
+        return f"Session exited with code {proc.returncode}"
 
 
 def recover_session(ns_name: str, stdscr, timeout: int = 300) -> str:
-    """Recover an orphaned namespace session. Captures output to protect curses."""
+    """Recover an orphaned namespace. Same TTY-aware pattern as launch."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
 
     cmd = [str(ns_script), ns_name, "--mode", "restore"]
 
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-        )
+        # NO pipes — needs real TTY for shell + sudo auth
+        proc = subprocess.run(cmd, timeout=timeout)
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied running wg-ns.sh (check sudoers config)"
-    except subprocess.TimeoutExpired as e:
+    except subprocess.TimeoutExpired:
         # Auto-cleanup on timeout — no hanging GC prompt
         _cleanup_stale_ns(ns_name)
-        stderr_tail = ""
-        if e.stderr:
-            stderr_tail = e.stderr.decode("utf-8", errors="replace")[-200:]
-        msg = f"Recovery timed out after {timeout}s — namespace cleaned up."
-        if stderr_tail.strip():
-            msg += f"\n{stderr_tail.strip()}"
-        return msg
+        return f"Recovery timed out after {timeout}s — namespace cleaned up."
     except Exception as exc:
         return f"Failed to recover session: {exc}"
 
     _refresh_tui(stdscr)
 
-    # Show child output in status bar (never to terminal directly)
-    child_output = ""
-    if proc.stderr:
-        err_text = proc.stderr.decode("utf-8", errors="replace")
-        lines = [l for l in err_text.splitlines() if "[" in l]
-        child_output = "\n".join(lines[-10:]) if lines else ""
-
     if proc.returncode == 0:
-        return child_output or ""
+        return ""
     else:
         # On failure, clean up the orphaned namespace
         _cleanup_stale_ns(ns_name)
-        err_msg = f"Recovery exited with code {proc.returncode}"
-        if child_output:
-            return f"{err_msg}\n{child_output}"
-        return err_msg
+        return f"Recovery exited with code {proc.returncode}"
 
 
 # ── Main TUI loop ─────────────────────────────────────────────────────
