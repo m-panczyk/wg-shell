@@ -444,6 +444,15 @@ def _refresh_tui(stdscr) -> None:
     except curses.error:
         pass                     # ignore draw errors on recovery
 
+
+def _cleanup_stale_ns(ns_name: str) -> None:
+    """Destroy a stale namespace and remove its tracker file. No-ops if gone."""
+    subprocess.run(["ip", "netns", "del", ns_name], capture_output=True)
+    tracker = TRACKER_DIR / ns_name
+    if tracker.is_file():
+        tracker.unlink()
+
+
 def launch_session(cfg: WgConfig, stdscr, timeout: int = 300) -> str:
     """Launch wg-ns.sh via subprocess. Returns error message or '' on success."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
@@ -453,47 +462,99 @@ def launch_session(cfg: WgConfig, stdscr, timeout: int = 300) -> str:
         cmd += ["--link", cfg.link_iface]
 
     try:
-        proc = subprocess.run(cmd, stdout=None, stderr=None, timeout=timeout)
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied running wg-ns.sh (check sudoers config)"
-    except subprocess.TimeoutExpired:
-        return f"Session timed out after {timeout}s — namespace may still be active"
+    except subprocess.TimeoutExpired as e:
+        # Child was killed — clean up any stale namespace left behind.
+        ns_name = f"wg-{cfg.label}-{os.getpid()}"
+        _cleanup_stale_ns(ns_name)
+        stderr_tail = ""
+        if e.stdout:
+            stderr_tail = e.stdout.decode("utf-8", errors="replace")[-200:]
+        elif e.stderr:
+            stderr_tail = e.stderr.decode("utf-8", errors="replace")[-200:]
+        return f"Session timed out after {timeout}s — namespace cleaned up.\n{stderr_tail.strip() if stderr_tail else ''}"
     except Exception as exc:
         return f"Failed to launch session: {exc}"
 
     _refresh_tui(stdscr)
 
+    # Show any child output in the status bar (never to terminal directly)
+    child_output = ""
+    if proc.stderr:
+        # Take last N bytes of stderr for display
+        err_text = proc.stderr.decode("utf-8", errors="replace")
+        lines = [l for l in err_text.splitlines() if "[" in l]
+        child_output = "\n".join(lines[-10:]) if lines else ""
+
     if proc.returncode == 0:
-        return ""
+        return child_output or ""
     else:
-        return f"Session exited with code {proc.returncode}"
+        # On failure, try to detect and clean up stale namespace
+        ns_name = f"wg-{cfg.label}-{os.getpid()}"
+        _cleanup_stale_ns(ns_name)
+        err_msg = f"Session exited with code {proc.returncode}"
+        if child_output:
+            return f"{err_msg}\n{child_output}"
+        return err_msg
 
 
 def recover_session(ns_name: str, stdscr, timeout: int = 300) -> str:
-    """Recover an orphaned namespace session. Same pattern as launch_session."""
+    """Recover an orphaned namespace session. Captures output to protect curses."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
 
     cmd = [str(ns_script), ns_name, "--mode", "restore"]
 
     try:
-        proc = subprocess.run(cmd, stdout=None, stderr=None, timeout=timeout)
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
     except FileNotFoundError:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied running wg-ns.sh (check sudoers config)"
-    except subprocess.TimeoutExpired:
-        return f"Recovery timed out after {timeout}s — namespace may still be active"
+    except subprocess.TimeoutExpired as e:
+        # Auto-cleanup on timeout — no hanging GC prompt
+        _cleanup_stale_ns(ns_name)
+        stderr_tail = ""
+        if e.stderr:
+            stderr_tail = e.stderr.decode("utf-8", errors="replace")[-200:]
+        msg = f"Recovery timed out after {timeout}s — namespace cleaned up."
+        if stderr_tail.strip():
+            msg += f"\n{stderr_tail.strip()}"
+        return msg
     except Exception as exc:
         return f"Failed to recover session: {exc}"
 
     _refresh_tui(stdscr)
 
+    # Show child output in status bar (never to terminal directly)
+    child_output = ""
+    if proc.stderr:
+        err_text = proc.stderr.decode("utf-8", errors="replace")
+        lines = [l for l in err_text.splitlines() if "[" in l]
+        child_output = "\n".join(lines[-10:]) if lines else ""
+
     if proc.returncode == 0:
-        return ""
+        return child_output or ""
     else:
-        return f"Recovery exited with code {proc.returncode}"
+        # On failure, clean up the orphaned namespace
+        _cleanup_stale_ns(ns_name)
+        err_msg = f"Recovery exited with code {proc.returncode}"
+        if child_output:
+            return f"{err_msg}\n{child_output}"
+        return err_msg
 
 
 # ── Main TUI loop ─────────────────────────────────────────────────────
@@ -554,18 +615,28 @@ def tui(stdscr):
             chosen_item = current_items[selected]
 
             if chosen_item is None:
-                # Launch without VPN — try shells with error tracking
-                status = "Launching bare shell..."
+                # Launch without VPN — exit curses so shell gets the raw TTY
+                curses.endwin()
                 shells_found = False
+                last_exit = 0
                 for _shell in ["fish", "bash", "sh"]:
                     try:
-                        _proc = subprocess.run([_shell], stdout=None, stderr=None)
+                        _proc = subprocess.run([_shell])
+                        last_exit = _proc.returncode
                         shells_found = True
                         break
                     except FileNotFoundError:
                         continue
                 if not shells_found:
+                    curses.curs_set(0)
+                    stdscr.refresh()
+                    curses.doupdate()
                     status = "ERROR: no shell available (fish/bash/sh not found)"
+                elif last_exit != 0:
+                    _refresh_tui(stdscr)
+                    status = f"Shell exited with code {last_exit}"
+                else:
+                    _refresh_tui(stdscr)
                 continue
 
             elif isinstance(chosen_item, StaleSession):  # Issue #12 fix: typed discriminator
