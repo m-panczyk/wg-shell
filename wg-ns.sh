@@ -383,10 +383,11 @@ _do_restore() {
 }
 
 # ── Garbage Collection (Stale Session Sweep) ─────────────────────────
-# Only runs when explicitly requested via --mode gc or WG_NS_GC=1 env var.
-# No longer auto-deletes in non-TTY mode — the TUI/Python decides what to do.
+# Runs on every launch unless NO_GC=1 (set automatically in restore/exec mode).
+# Non-TTY (called from Python TUI): auto-deletes silently.
+# TTY (interactive): prompts user to restore or delete.
 
-if ([ "${WG_NS_GC:-0}" = "1" ] || [ "$MODE" = "gc" ]) && [ "$NO_GC" != "1" ]; then
+if [ "$NO_GC" != "1" ]; then
     mkdir -p "$TRACKER"
 
     # Use an array instead of space-delimited string (fixes Issue #5/9: word-splitting safety)
