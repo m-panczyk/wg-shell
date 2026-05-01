@@ -522,9 +522,7 @@ def launch_session(cfg: WgConfig, stdscr, timeout: int = 300) -> str:
         cmd += ["--link", cfg.link_iface]
 
     try:
-        # NO pipes for interactive sessions — wg-ns.sh needs a real TTY.
-        # stdout/stderr go to the terminal directly (curses already exited).
-        # stdin is inherited so sudo can prompt and the shell gets full TTY access.
+        curses.endwin()  # restore terminal before handing it to the child shell
         proc = subprocess.run(cmd, timeout=timeout)
     except FileNotFoundError:
         return "wg-ns.sh not found"
@@ -556,7 +554,7 @@ def recover_session(ns_name: str, stdscr, timeout: int = 300) -> str:
     cmd = [str(ns_script), ns_name, "--mode", "restore"]
 
     try:
-        # NO pipes — needs real TTY for shell + sudo auth
+        curses.endwin()  # restore terminal before handing it to the child shell
         proc = subprocess.run(cmd, timeout=timeout)
     except FileNotFoundError:
         return "wg-ns.sh not found"

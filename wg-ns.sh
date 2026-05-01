@@ -373,16 +373,13 @@ _do_restore() {
     WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
     echo "[Attached to existing session: ${NS_NAME}]" >&2
 
-    exec ip netns exec "$NS_NAME" sh -c '
-        PS1="\[01;32m\]wg(recovered):\[00m\] \w \$ "
-        if command -v fish >/dev/null 2>&1; then
-            exec fish
-        elif command -v bash >/dev/null 2>&1; then
-            exec bash
-        else
-            exec sh
-        fi
-    '
+    if command -v fish >/dev/null 2>&1; then
+        exec ip netns exec "$NS_NAME" fish
+    elif command -v bash >/dev/null 2>&1; then
+        exec ip netns exec "$NS_NAME" bash
+    else
+        exec ip netns exec "$NS_NAME" sh
+    fi
 }
 
 # ── Garbage Collection (Stale Session Sweep) ─────────────────────────
