@@ -389,14 +389,7 @@ _do_restore() {
 # Only runs when explicitly requested via --mode gc or WG_NS_GC=1 env var.
 # No longer auto-deletes in non-TTY mode — the TUI/Python decides what to do.
 
-if [ "${WG_NS_GC:-0}" = "1" ]; then
-    # Explicit GC requested (e.g., from launch.py subprocess)
-    : # MODE stays as-is; gc block below runs regardless of MODE value
-elif [ "$MODE" != "gc" ]; then
-    MODE=""  # disable mode-specific logic, fall through to launch path only
-fi
-
-if [ "${WG_NS_GC:-0}" = "1" ] || ([ -n "$MODE" ] && [ "$MODE" = "gc" ]) && [ "$NO_GC" != "1" ]; then
+if ([ "${WG_NS_GC:-0}" = "1" ] || [ "$MODE" = "gc" ]) && [ "$NO_GC" != "1" ]; then
     mkdir -p "$TRACKER"
 
     # Use an array instead of space-delimited string (fixes Issue #5/9: word-splitting safety)
