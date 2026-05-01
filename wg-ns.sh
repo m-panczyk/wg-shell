@@ -171,7 +171,7 @@ cleanup_veth_link() {
     echo "[Cleaning up equipment VETH link: $LINK_VETH_HOST]" >&2
 
     # Remove namespace-side interface (if namespace still exists)
-    if ip netns list 2>/dev/null | grep -q "^${NS_NAME}$"; then
+    if ip netns list 2>/dev/null | grep -q "^${NS_NAME}[[:space:]]"; then
         ip -n "$NS_NAME" link del eq0 2>/dev/null || true
     fi
 
@@ -618,7 +618,7 @@ if [ "$MODE" = "restore" ]; then
     fi
 
     # Check if namespace actually exists on the system
-    if ! ip netns list | grep -q "^${_target_ns}$"; then
+    if ! ip netns list | grep -q "^${_target_ns}[[:space:]]"; then
         echo "[Error] Namespace '${_target_ns}' does not exist. Cannot restore." >&2
         exit 1
     fi
