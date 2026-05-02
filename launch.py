@@ -552,7 +552,7 @@ def launch_session(cfg: WgConfig, stdscr, timeout: int = 300) -> str:
     """Launch wg-ns.sh via subprocess. Returns error message or '' on success."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
 
-    cmd = [str(ns_script), str(cfg.path)]
+    cmd = [str(ns_script), str(cfg.path), "--no-gc"]
     if cfg.link_iface:
         cmd += ["--link", cfg.link_iface]
 
@@ -586,7 +586,7 @@ def recover_session(ns_name: str, stdscr, timeout: int = 300) -> str:
     """Recover an orphaned namespace. Same TTY-aware pattern as launch."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
 
-    cmd = [str(ns_script), ns_name, "--mode", "restore"]
+    cmd = [str(ns_script), ns_name, "--mode", "restore", "--no-gc"]
 
     try:
         curses.endwin()  # restore terminal before handing it to the child shell

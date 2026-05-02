@@ -35,9 +35,7 @@ OUT_IFACE=""           # dynamic outbound interface from ip route (fixes C2 leak
 # ── Helpers ──────────────────────────────────────────────────────────
 
 cleanup_tracker() {
-    if [ -n "$NS_NAME" ] && [ "$MODE" = "launch" ]; then
-        rm -f "${TRACKER}/${NS_NAME}" 2>/dev/null || true
-    fi
+    [ -n "$NS_NAME" ] && rm -f "${TRACKER}/${NS_NAME}" 2>/dev/null || true
 }
 
 # Generate a short unique name ≤13 chars from input, prepend prefix.
@@ -362,23 +360,35 @@ _do_restore() {
     local _target_ns="$1"
     local _tracker_file="${TRACKER}/${_target_ns}"
 
-    # Read existing metadata to preserve it during PID update
-    _existing_conf=$(grep "^CONF=" "$_tracker_file" 2>/dev/null || true)
-    _existing_link=$(grep "^LINK=" "$_tracker_file" 2>/dev/null || true)
+    _existing_conf=$(grep "^CONF=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
+    _existing_link=$(grep "^LINK=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
 
-    # Update PARENT_PID while preserving existing CONF/LINK
-    { echo "PARENT_PID=$$"; [ -n "$_existing_conf" ] && echo "$_existing_conf"; [ -n "$_existing_link" ] && echo "$_existing_link"; } > "$_tracker_file"
+    # Update tracker with current PID
+    { echo "PARENT_PID=$$"
+      [ -n "$_existing_conf" ] && echo "CONF=$_existing_conf"
+      [ -n "$_existing_link" ] && echo "LINK=$_existing_link"
+    } > "$_tracker_file"
 
+    # Restore global state so cleanup functions can do their job
     NS_NAME="$_target_ns"
     WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
+    BRIDGE_HOST_IFACE=$(short_name "vbg" "$NS_NAME")
+    OUT_IFACE=$(ip -4 route show default | awk '/^default/ {print $5; exit}')
+    if [ -n "$_existing_link" ]; then
+        _eq_sfx=$(short_name "eq" "$NS_NAME")
+        LINK_VETH_HOST="eqh_${_eq_sfx}"
+    fi
+
+    trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link; ip netns del "$NS_NAME" 2>/dev/null || true' EXIT INT TERM
+
     echo "[Attached to existing session: ${NS_NAME}]" >&2
 
     if command -v fish >/dev/null 2>&1; then
-        exec ip netns exec "$NS_NAME" fish
+        ip netns exec "$NS_NAME" fish
     elif command -v bash >/dev/null 2>&1; then
-        exec ip netns exec "$NS_NAME" bash
+        ip netns exec "$NS_NAME" bash
     else
-        exec ip netns exec "$NS_NAME" sh
+        ip netns exec "$NS_NAME" sh
     fi
 }
 
@@ -622,6 +632,7 @@ if [ "$MODE" = "restore" ]; then
     fi
 
     _do_restore "$_target_ns" || exit 1
+    exit 0
 fi
 
 # ── Setup: New Session (Launch Mode) ─────────────────────────────────
@@ -775,7 +786,7 @@ echo "[==========================]" >&2
 
 # 4. Launch Shell inside namespace
 echo "[=== Entering interactive shell ===]" >&2
-exec env WG_WORKDIR="$WORKDIR" ip netns exec "$NS_NAME" sh -c '
+env WG_WORKDIR="$WORKDIR" ip netns exec "$NS_NAME" sh -c '
     # Restore DNS using fallback chain (fixes H2: no silent broken DNS)
     dns_restore() {
         local _workdir="${1:-}"
