@@ -51,7 +51,7 @@ class TestLaunchSessionNoPipes(unittest.TestCase):
     @patch("launch.subprocess.run")
     def test_timeout_cleans_up(self, mock_run, _endwin):
         def _side_effect(cmd, **kw):
-            if cmd[0].endswith("wg-ns.sh"):
+            if "wg-ns.sh" in " ".join(cmd):
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=300)
             return MagicMock(returncode=0)
         mock_run.side_effect = _side_effect

@@ -446,15 +446,15 @@ def _refresh_tui(stdscr) -> None:
 
 
 def _run_script(args: list[str], stdscr) -> str:
-    """Run wg-ns.sh with args. Restores terminal first. Returns '' on success."""
+    """Run wg-ns.sh with args via sudo. Restores terminal first. Returns '' on success."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
     try:
         curses.endwin()
-        proc = subprocess.run([str(ns_script)] + args)
+        proc = subprocess.run(["sudo", str(ns_script)] + args)
     except FileNotFoundError:
-        return "wg-ns.sh not found"
+        return "sudo or wg-ns.sh not found"
     except PermissionError:
-        return "Permission denied (check sudoers)"
+        return "Permission denied"
     except Exception as exc:
         return str(exc)
     _refresh_tui(stdscr)

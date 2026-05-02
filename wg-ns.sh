@@ -5,9 +5,10 @@
 
 set -eu
 
-# ── Auto-sudo escalation ─────────────────────────────────────────────
+# ── Root check ───────────────────────────────────────────────────────
 if [ "$(id -u)" -ne 0 ]; then
-    exec sudo ORIGINAL_USER="$(id -un)" "$0" "$@"
+    echo "[Error] wg-ns.sh must be run as root (use sudo)." >&2
+    exit 1
 fi
 
 # ── Constants & State ────────────────────────────────────────────────
