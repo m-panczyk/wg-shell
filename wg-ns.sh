@@ -376,8 +376,8 @@ _launch_shell() {
             HOME="$_home" USER="$ORIGINAL_USER" LOGNAME="$ORIGINAL_USER" \
             ip netns exec "$_ns" setpriv \
                 --reuid="$_uid" --regid="$_gid" --init-groups \
-                --inh-caps="+cap_net_raw,+cap_net_admin" \
-                --ambient-caps="+cap_net_raw,+cap_net_admin" \
+                --inh-caps="+net_raw,+net_admin" \
+                --ambient-caps="+net_raw,+net_admin" \
                 -- "$_user_shell"
         else
             ip netns exec "$_ns" su -l -s "$_user_shell" "$ORIGINAL_USER"
