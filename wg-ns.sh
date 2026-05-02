@@ -7,7 +7,7 @@ set -eu
 
 # ── Auto-sudo escalation ─────────────────────────────────────────────
 if [ "$(id -u)" -ne 0 ]; then
-    exec sudo "$0" "$@"
+    exec sudo ORIGINAL_USER="$(id -un)" "$0" "$@"
 fi
 
 # ── Constants & State ────────────────────────────────────────────────
@@ -19,6 +19,7 @@ PARENT_PID="$$"
 CONF_PATH=""
 LINK_IFACE=""
 MODE="launch"
+ORIGINAL_USER="${ORIGINAL_USER:-${SUDO_USER:-root}}"
 
 # ── Bridge state (namespace → host internet) ─────────────────────────
 # A veth pair connects the namespace to the host's outbound interface.
@@ -355,6 +356,35 @@ done
 # Skip GC in non-launch modes
 case "$MODE" in attach|delete|exec) NO_GC=1 ;; esac
 
+# ── Shell launcher — drops privileges back to ORIGINAL_USER ──────────
+# Uses setpriv (preferred) to switch UID/GID while keeping cap_net_raw and
+# cap_net_admin as ambient capabilities so ping/tcpdump work for the user.
+# Falls back to su -l if setpriv is unavailable (loses network caps).
+_launch_shell() {
+    local _ns="$1"
+    if [ -z "$ORIGINAL_USER" ] || [ "$ORIGINAL_USER" = "root" ]; then
+        if command -v fish >/dev/null 2>&1; then ip netns exec "$_ns" fish
+        elif command -v bash >/dev/null 2>&1; then ip netns exec "$_ns" bash
+        else ip netns exec "$_ns" sh; fi
+    else
+        _user_shell=$(getent passwd "$ORIGINAL_USER" 2>/dev/null | cut -d: -f7 || true)
+        [ -x "$_user_shell" ] || _user_shell=$(command -v fish 2>/dev/null || command -v bash 2>/dev/null || echo /bin/sh)
+        _uid=$(id -u "$ORIGINAL_USER")
+        _gid=$(id -g "$ORIGINAL_USER")
+        _home=$(getent passwd "$ORIGINAL_USER" 2>/dev/null | cut -d: -f6 || echo "/home/$ORIGINAL_USER")
+        if command -v setpriv >/dev/null 2>&1; then
+            HOME="$_home" USER="$ORIGINAL_USER" LOGNAME="$ORIGINAL_USER" \
+            ip netns exec "$_ns" setpriv \
+                --reuid="$_uid" --regid="$_gid" --init-groups \
+                --inh-caps="+cap_net_raw,+cap_net_admin" \
+                --ambient-caps="+cap_net_raw,+cap_net_admin" \
+                -- "$_user_shell"
+        else
+            ip netns exec "$_ns" su -l -s "$_user_shell" "$ORIGINAL_USER"
+        fi
+    fi
+}
+
 # ── Attach Helper — open a shell in an existing namespace ─────────────
 # Namespace persists after shell exits. Only updates PARENT_PID in tracker.
 _do_attach() {
@@ -371,15 +401,9 @@ _do_attach() {
     } > "$_tracker_file"
 
     NS_NAME="$_target_ns"
-    echo "[Attaching shell to namespace: ${NS_NAME}]" >&2
+    echo "[Attaching shell to namespace: ${NS_NAME} as ${ORIGINAL_USER}]" >&2
 
-    if command -v fish >/dev/null 2>&1; then
-        ip netns exec "$NS_NAME" fish
-    elif command -v bash >/dev/null 2>&1; then
-        ip netns exec "$NS_NAME" bash
-    else
-        ip netns exec "$NS_NAME" sh
-    fi
+    _launch_shell "$NS_NAME"
 
     # Shell exited — clear PARENT_PID so TUI shows namespace as idle (not attached)
     { echo "PARENT_PID="
