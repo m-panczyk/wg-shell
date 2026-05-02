@@ -642,6 +642,23 @@ fi
 
 mkdir -p "$WORKDIR"
 
+# Check for an already-running session with the same config
+for _entry in "${TRACKER}/"*; do
+    [ -f "$_entry" ] || continue
+    case "$(basename "$_entry")" in *veth*|*.pid*) continue ;; esac
+    _entry_conf=$(grep "^CONF=" "$_entry" 2>/dev/null | cut -d= -f2-)
+    [ "$_entry_conf" = "$CONF_PATH" ] || continue
+    _existing_ns=$(basename "$_entry")
+    if ip netns list | grep -q "^${_existing_ns}[[:space:]]"; then
+        _entry_pid=$(grep "^PARENT_PID=" "$_entry" 2>/dev/null | cut -d= -f2-)
+        if [ -n "$_entry_pid" ] && kill -0 "$_entry_pid" 2>/dev/null; then
+            echo "[Error] Session already running for $(basename "$CONF_PATH"): ${_existing_ns} (PID ${_entry_pid})" >&2
+            echo "        Attach: wg-ns.sh ${_existing_ns} --mode restore" >&2
+            exit 2
+        fi
+    fi
+done
+
 # 0. Create the network namespace
 echo "[Creating network namespace: ${NS_NAME}]" >&2
 if ! ip netns add "$NS_NAME"; then

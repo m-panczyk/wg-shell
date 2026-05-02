@@ -128,6 +128,41 @@ def _detail_lines(cfg: WgConfig) -> list[str]:
 
 # ── Session Tracker / Recovery ────────────────────────────────────────
 
+def _read_tracker(entry: Path) -> dict[str, str]:
+    """Parse a tracker file into a dict of key→value."""
+    result: dict[str, str] = {}
+    for line in entry.read_text().splitlines():
+        if "=" in line:
+            k, _, v = line.partition("=")
+            result[k.strip()] = v.strip()
+    return result
+
+
+def find_active_session(cfg: WgConfig) -> str | None:
+    """Return ns_name of a live session for this config, or None."""
+    if not TRACKER_DIR.exists():
+        return None
+    ns_result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
+    live_ns = {line.split("(")[0].strip() for line in ns_result.stdout.splitlines() if line.strip()}
+    for entry in TRACKER_DIR.iterdir():
+        if not entry.is_file() or "veth" in entry.name:
+            continue
+        meta = _read_tracker(entry)
+        if meta.get("CONF") != str(cfg.path):
+            continue
+        ns_name = entry.name
+        if ns_name not in live_ns:
+            continue
+        pid = meta.get("PARENT_PID", "")
+        if pid:
+            try:
+                os.kill(int(pid), 0)
+                return ns_name  # namespace alive, PID alive → active session
+            except (OSError, ValueError):
+                pass
+    return None
+
+
 def get_stale_sessions() -> list[StaleSession]:
     """Returns [StaleSession] for orphaned sessions.
     
@@ -667,7 +702,13 @@ def tui(stdscr):
                 continue
 
             else:
-                # Launch new VPN session — use subprocess to capture errors
+                # Block duplicate sessions — same config can only run once
+                active_ns = find_active_session(chosen_item)
+                if active_ns:
+                    result = recover_session(active_ns, stdscr)
+                    if result:
+                        status = f"Attach failed: {result}"
+                    continue
                 result = launch_session(chosen_item, stdscr)
                 if result:
                     status = f"Launch failed: {result}"
