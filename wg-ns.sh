@@ -12,8 +12,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # ── Constants & State ────────────────────────────────────────────────
-BASE_DIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$PWD")")
-TRACKER="${BASE_DIR}/.wg-tracker"
+TRACKER="${WG_SHELL_TRACKER:-/run/wg-shell}"
 WORKDIR=""
 NS_NAME=""
 PARENT_PID="$$"
@@ -330,6 +329,8 @@ setup_veth_link() {
     echo "[Equipment VETH ready: host=$veth_host (${HOST_VETH_IP%%/*}), ns=eq0 ($EQ_NS_IP)]" >&2
 }
 
+mkdir -p "$TRACKER"
+
 # ── Argument Parsing ─────────────────────────────────────────────────
 
 if [ $# -lt 1 ]; then
@@ -419,8 +420,6 @@ _do_attach() {
 # TTY (interactive): prompts user to restore or delete.
 
 if [ "$NO_GC" != "1" ]; then
-    mkdir -p "$TRACKER"
-
     # Use an array instead of space-delimited string (fixes Issue #5/9: word-splitting safety)
     # Track stale namespaces using newline-delimited list (POSIX compatible)
     stale_ns_list=""

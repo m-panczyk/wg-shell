@@ -11,8 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
-CONFIGS_DIR = SCRIPT_DIR / "configs"
-TRACKER_DIR = SCRIPT_DIR / ".wg-tracker"
+
+_xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+CONFIGS_DIR = Path(os.environ.get("WG_SHELL_CONFIGS", _xdg_config / "wg-shell" / "configs"))
+TRACKER_DIR = Path(os.environ.get("WG_SHELL_TRACKER", "/run/wg-shell"))
 
 
 def config_ns_name(path: Path) -> str:
@@ -450,7 +452,7 @@ def _run_script(args: list[str], stdscr) -> str:
     ns_script = SCRIPT_DIR / "wg-ns.sh"
     try:
         curses.endwin()
-        proc = subprocess.run(["sudo", str(ns_script)] + args)
+        proc = subprocess.run(["sudo", f"WG_SHELL_TRACKER={TRACKER_DIR}", str(ns_script)] + args)
     except FileNotFoundError:
         return "sudo or wg-ns.sh not found"
     except PermissionError:
