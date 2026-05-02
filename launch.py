@@ -43,8 +43,10 @@ class WgConfig:
     description: str
     ip: str
     access: str
-    link_iface: str = ""  # NEW: equipment interface for multi-link mode
+    link_iface: str = ""
     raw_sections: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)
+    ns_name: str | None = None   # active namespace name (= path.stem) if namespace exists
+    ns_attached: bool = False    # True if a shell is currently attached
 
     @property
     def rel_path(self) -> str:
@@ -53,9 +55,8 @@ class WgConfig:
 
 @dataclass(frozen=True)
 class StaleSession:
-    """Discriminator for orphaned namespace sessions (fixes Issue #12)."""
+    """Namespace with no matching config file (truly orphaned)."""
     ns_name: str
-    config_path: Path | None = None  # Loaded from tracker CONF metadata if available
 
 
 def _parse_config(path: Path) -> WgConfig:
@@ -102,9 +103,65 @@ def _parse_config(path: Path) -> WgConfig:
     )
 
 
+def _live_ns() -> set[str]:
+    r = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
+    return {line.split("(")[0].strip() for line in r.stdout.splitlines() if line.strip()}
+
+
 def find_configs() -> list[WgConfig]:
+    """Return configs enriched with namespace state. Ghost tracker files are pruned."""
     CONFIGS_DIR.mkdir(exist_ok=True)
-    return [_parse_config(p) for p in sorted(CONFIGS_DIR.rglob("*.conf"))]
+    live = _live_ns()
+
+    # Load all tracker files once
+    trackers: dict[str, dict[str, str]] = {}
+    if TRACKER_DIR.exists():
+        for entry in TRACKER_DIR.iterdir():
+            if entry.is_file() and "veth" not in entry.name:
+                try:
+                    meta: dict[str, str] = {}
+                    for line in entry.read_text().splitlines():
+                        if "=" in line:
+                            k, _, v = line.partition("=")
+                            meta[k.strip()] = v.strip()
+                    trackers[entry.name] = meta
+                except OSError:
+                    pass
+
+    configs: list[WgConfig] = []
+    for path in sorted(CONFIGS_DIR.rglob("*.conf")):
+        base = _parse_config(path)
+        ns = path.stem  # deterministic: wg-k8s.conf → wg-k8s
+        meta = trackers.get(ns)
+
+        if meta is not None and ns in live and meta.get("CONF") == str(path):
+            pid = meta.get("PARENT_PID", "")
+            attached = False
+            if pid:
+                try:
+                    os.kill(int(pid), 0)
+                    attached = True
+                except (OSError, ValueError):
+                    pass
+            from dataclasses import replace
+            configs.append(replace(base, ns_name=ns, ns_attached=attached))
+        else:
+            # Prune ghost tracker (tracker exists but namespace gone or conf mismatch)
+            if meta is not None and ns not in live:
+                try:
+                    (TRACKER_DIR / ns).unlink()
+                except OSError:
+                    pass
+            configs.append(base)
+
+    return configs
+
+
+def find_orphaned_sessions(configs: list[WgConfig]) -> list[StaleSession]:
+    """Return namespaces that exist but don't match any config."""
+    claimed = {c.ns_name for c in configs if c.ns_name}
+    live = _live_ns()
+    return [StaleSession(ns_name=ns) for ns in sorted(live - claimed)]
 
 
 def _detail_lines(cfg: WgConfig) -> list[str]:
@@ -128,130 +185,9 @@ def _detail_lines(cfg: WgConfig) -> list[str]:
 
 # ── Session Tracker / Recovery ────────────────────────────────────────
 
-def _read_tracker(entry: Path) -> dict[str, str]:
-    """Parse a tracker file into a dict of key→value."""
-    result: dict[str, str] = {}
-    for line in entry.read_text().splitlines():
-        if "=" in line:
-            k, _, v = line.partition("=")
-            result[k.strip()] = v.strip()
-    return result
-
-
-def find_active_session(cfg: WgConfig) -> str | None:
-    """Return ns_name of a live session for this config, or None."""
-    if not TRACKER_DIR.exists():
-        return None
-    ns_result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-    live_ns = {line.split("(")[0].strip() for line in ns_result.stdout.splitlines() if line.strip()}
-    for entry in TRACKER_DIR.iterdir():
-        if not entry.is_file() or "veth" in entry.name:
-            continue
-        meta = _read_tracker(entry)
-        if meta.get("CONF") != str(cfg.path):
-            continue
-        ns_name = entry.name
-        if ns_name not in live_ns:
-            continue
-        pid = meta.get("PARENT_PID", "")
-        if pid:
-            try:
-                os.kill(int(pid), 0)
-                return ns_name  # namespace alive, PID alive → active session
-            except (OSError, ValueError):
-                pass
-    return None
-
-
 def get_stale_sessions() -> list[StaleSession]:
-    """Returns [StaleSession] for orphaned sessions.
-    
-    Detects two kinds of orphaning:
-      1) Tracker file exists but namespace is gone (orphaned tracker)
-      2) Namespace exists but no tracker file (orphaned namespace, e.g. from crash)
-    """
-    stale = []
-    
-    # ── Pass 1: Check all tracker files — find ones with missing namespaces ──
-    if TRACKER_DIR.exists():
-        result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-        existing_ns_names: set[str] = set()
-        for ns_line in result.stdout.strip().split("\n"):
-            ns_line = ns_line.strip()
-            if ns_line:
-                name = ns_line.split("(")[0].strip()
-                existing_ns_names.add(name)
-
-        for entry in sorted(TRACKER_DIR.iterdir()):
-            if not entry.is_file():
-                continue
-            ns_name = entry.name
-            if "veth" in ns_name:
-                continue
-
-            # Namespace missing but tracker exists → orphaned tracker
-            if ns_name not in existing_ns_names:
-                config_path: Path | None = None
-                pid_line = entry.read_text().strip()
-                for line in pid_line.split("\n"):
-                    stripped = line.strip()
-                    if stripped.startswith("CONF="):
-                        conf_file = stripped[5:]
-                        if conf_file and (CONFIGS_DIR / conf_file).is_file():
-                            config_path = CONFIGS_DIR / conf_file
-                        break
-                stale.append(StaleSession(ns_name=ns_name, config_path=config_path))
-                continue
-
-            # Namespace exists — check if PID owner is alive
-            pid_line = entry.read_text().strip()
-            parent_pid: str | None = None
-            for line in pid_line.split("\n"):
-                stripped = line.strip()
-                if stripped.startswith("PARENT_PID="):
-                    parent_pid = stripped[11:]
-                    break
-
-            is_alive = False
-            if parent_pid:
-                try:
-                    os.kill(int(parent_pid), 0)
-                    is_alive = True
-                except (OSError, ValueError):
-                    is_alive = False
-
-            # Namespace exists but PID owner dead → stale session
-            if not is_alive:
-                config_path: Path | None = None
-                for line in pid_line.split("\n"):
-                    stripped = line.strip()
-                    if stripped.startswith("CONF="):
-                        conf_file = stripped[5:]
-                        if conf_file and (CONFIGS_DIR / conf_file).is_file():
-                            config_path = CONFIGS_DIR / conf_file
-                        break
-                stale.append(StaleSession(ns_name=ns_name, config_path=config_path))
-
-    # ── Pass 2: Check for namespaces with no tracker file ──
-    result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-    all_ns_names: set[str] = set()
-    for ns_line in result.stdout.strip().split("\n"):
-        ns_line = ns_line.strip()
-        if ns_line:
-            name = ns_line.split("(")[0].strip()
-            all_ns_names.add(name)
-
-    tracker_ns_names: set[str] = set()
-    if TRACKER_DIR.exists():
-        for entry in TRACKER_DIR.iterdir():
-            if entry.is_file() and "veth" not in entry.name:
-                tracker_ns_names.add(entry.name)
-
-    orphaned = all_ns_names - tracker_ns_names
-    for ns_name in sorted(orphaned):
-        stale.append(StaleSession(ns_name=ns_name))
-
-    return stale
+    # Legacy wrapper — use find_orphaned_sessions(find_configs()) instead
+    return find_orphaned_sessions(find_configs())
 
 
 # ── Drawing ───────────────────────────────────────────────────────────
@@ -287,11 +223,20 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
             stdscr.addstr(y, 0, row[:LIST_W - 1])
             continue
 
-        is_stale = isinstance(item, StaleSession)  # Issue #12 fix: typed discriminator
-        label = item.ns_name if is_stale else item.label
-        ip_tag = f"  {item.ip}" if not is_stale and item.ip else ""
+        is_stale = isinstance(item, StaleSession)
+        if is_stale:
+            label = item.ns_name
+            state = "?"
+            ip_tag = ""
+        else:
+            label = item.label
+            ip_tag = f" {item.ip}" if item.ip else ""
+            if item.ns_name:
+                state = "~" if item.ns_attached else "*"
+            else:
+                state = " "
         prefix = '>' if idx == selected else ' '
-        row = f" {prefix} {label}{ip_tag}"[:LIST_W - 1]
+        row = f" {prefix}{state} {label}{ip_tag}"[:LIST_W - 1]
 
         if idx == selected:
             stdscr.attron(curses.A_REVERSE | curses.A_BOLD)
@@ -318,17 +263,16 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
                 "Launches a bare shell on the host network."
             ]
         elif is_stale:
-            cfg_hint = ""
-            if item.config_path:
-                cfg_hint = f"  Config: {item.config_path.relative_to(CONFIGS_DIR)}"
             detail = [
-                f"Orphaned session: {item.ns_name}{cfg_hint}",
+                f"Orphaned namespace: {item.ns_name}",
                 "",
-                "Press Enter to recover / attach to this namespace.",
-                "It will be automatically cleaned up when you exit."
+                "No matching config. Press d to delete.",
             ]
         else:
             detail = _detail_lines(item)
+            if item.ns_name:
+                state_line = f"Namespace: {item.ns_name}  [{'attached' if item.ns_attached else 'idle'}]"
+                detail = [state_line, ""] + detail
 
     dx = LIST_W + 1
     for i in range(BODY_H):
@@ -354,7 +298,7 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
             pass
 
     # ── Hint bar & status bar ─────────────────────────────────────────
-    hint = " ↑↓/jk select   Enter launch/recover   d/x delete   m link   n new   e edit   q quit "
+    hint = " ↑↓/jk select   Enter attach/launch   d delete-ns/config   x delete-all-ns   n new   e edit   q quit "
     stdscr.attron(curses.A_DIM)
     stdscr.addstr(h - HINT_H - STATUS_H - 1, 0, hint.ljust(w)[:w])
     stdscr.attroff(curses.A_DIM)
@@ -430,37 +374,6 @@ def _open_vim(stdscr, path: Path):
     curses.doupdate()
 
 
-# ── Session Cleanup ───────────────────────────────────────────────────
-
-def _cleanup_stale_sessions(stdscr, stale: list[StaleSession]) -> str:
-    """Remove ALL stale sessions immediately — namespace + tracker files."""
-    if not stale:
-        return "No stale sessions to clean up."
-
-    h, w = stdscr.getmaxyx()
-    msg = f" Delete {len(stale)} stale session(s)? (y/N) ".center(w)[:w]
-    stdscr.attron(curses.A_BOLD | curses.A_REVERSE)
-    stdscr.addstr(h // 2 - 1, max(0, (w - len(msg)) // 2), msg.ljust(w)[:w])
-    stdscr.attroff(curses.A_BOLD | curses.A_REVERSE)
-    stdscr.refresh()
-
-    key = stdscr.getch()
-    if key not in (ord("y"), ord("Y")):
-        return "Cleanup cancelled."
-
-    removed = 0
-    for s in stale:
-        # Remove namespace
-        subprocess.run(["ip", "netns", "del", s.ns_name], capture_output=True)
-        # Remove tracker file
-        tracker_file = TRACKER_DIR / s.ns_name
-        if tracker_file.is_file():
-            tracker_file.unlink()
-        removed += 1
-
-    return f"Removed {removed} stale session(s)."
-
-
 # ── Actions ───────────────────────────────────────────────────────────
 
 def _action_new(stdscr) -> tuple[WgConfig | None, str]:
@@ -503,22 +416,6 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 
     key = stdscr.getch()
     if key in (ord("y"), ord("Y")):
-        # Clean up any stale sessions associated with this config
-        rel = cfg.rel_path
-        if TRACKER_DIR.exists():
-            for entry in TRACKER_DIR.iterdir():
-                if not entry.is_file() or "veth" in entry.name:
-                    continue
-                try:
-                    content = entry.read_text().strip()
-                    for line in content.split("\n"):
-                        stripped = line.strip()
-                        if stripped.startswith("CONF=") and stripped[5:] == rel:
-                            ns_name = entry.name
-                            subprocess.run(["ip", "netns", "del", ns_name], capture_output=True)
-                            entry.unlink()
-                except Exception:
-                    pass  # Skip entries we can't read/parse
         shutil.rmtree(cfg.path.parent)
         return f"Deleted {cfg.rel_path}"
     return ""
@@ -540,112 +437,76 @@ def _refresh_tui(stdscr) -> None:
         pass                     # ignore draw errors on recovery
 
 
-def _cleanup_stale_ns(ns_name: str) -> None:
-    """Destroy a stale namespace and remove its tracker file. No-ops if gone."""
-    subprocess.run(["ip", "netns", "del", ns_name], capture_output=True)
-    tracker = TRACKER_DIR / ns_name
-    if tracker.is_file():
-        tracker.unlink()
-
-
-def launch_session(cfg: WgConfig, stdscr, timeout: int = 300) -> str:
-    """Launch wg-ns.sh via subprocess. Returns error message or '' on success."""
+def _run_script(args: list[str], stdscr) -> str:
+    """Run wg-ns.sh with args. Restores terminal first. Returns '' on success."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
+    try:
+        curses.endwin()
+        proc = subprocess.run([str(ns_script)] + args)
+    except FileNotFoundError:
+        return "wg-ns.sh not found"
+    except PermissionError:
+        return "Permission denied (check sudoers)"
+    except Exception as exc:
+        return str(exc)
+    _refresh_tui(stdscr)
+    return "" if proc.returncode == 0 else f"Exit code {proc.returncode}"
 
-    cmd = [str(ns_script), str(cfg.path), "--no-gc"]
+
+def launch_session(cfg: WgConfig, stdscr) -> str:
+    """Create namespace for cfg (or attach if already exists)."""
+    args = [str(cfg.path), "--no-gc"]
     if cfg.link_iface:
-        cmd += ["--link", cfg.link_iface]
-
-    try:
-        curses.endwin()  # restore terminal before handing it to the child shell
-        proc = subprocess.run(cmd, timeout=timeout)
-    except FileNotFoundError:
-        return "wg-ns.sh not found"
-    except PermissionError:
-        return "Permission denied running wg-ns.sh (check sudoers config)"
-    except subprocess.TimeoutExpired:
-        # Child was killed — clean up any stale namespace left behind.
-        ns_name = f"wg-{cfg.label}-{os.getpid()}"
-        _cleanup_stale_ns(ns_name)
-        return f"Session timed out after {timeout}s — namespace cleaned up."
-    except Exception as exc:
-        return f"Failed to launch session: {exc}"
-
-    _refresh_tui(stdscr)
-
-    if proc.returncode == 0:
-        return ""
-    else:
-        # On failure, try to detect and clean up stale namespace
-        ns_name = f"wg-{cfg.label}-{os.getpid()}"
-        _cleanup_stale_ns(ns_name)
-        return f"Session exited with code {proc.returncode}"
+        args += ["--link", cfg.link_iface]
+    return _run_script(args, stdscr)
 
 
-def recover_session(ns_name: str, stdscr, timeout: int = 300) -> str:
-    """Recover an orphaned namespace. Same TTY-aware pattern as launch."""
-    ns_script = SCRIPT_DIR / "wg-ns.sh"
+def attach_session(ns_name: str, stdscr) -> str:
+    """Open a shell in an existing namespace."""
+    return _run_script([ns_name, "--mode", "attach", "--no-gc"], stdscr)
 
-    cmd = [str(ns_script), ns_name, "--mode", "restore", "--no-gc"]
 
-    try:
-        curses.endwin()  # restore terminal before handing it to the child shell
-        proc = subprocess.run(cmd, timeout=timeout)
-    except FileNotFoundError:
-        return "wg-ns.sh not found"
-    except PermissionError:
-        return "Permission denied running wg-ns.sh (check sudoers config)"
-    except subprocess.TimeoutExpired:
-        # Auto-cleanup on timeout — no hanging GC prompt
-        _cleanup_stale_ns(ns_name)
-        return f"Recovery timed out after {timeout}s — namespace cleaned up."
-    except Exception as exc:
-        return f"Failed to recover session: {exc}"
-
-    _refresh_tui(stdscr)
-
-    if proc.returncode == 0:
-        return ""
-    else:
-        # On failure, clean up the orphaned namespace
-        _cleanup_stale_ns(ns_name)
-        return f"Recovery exited with code {proc.returncode}"
+def delete_session(ns_name: str, stdscr) -> str:
+    """Tear down a namespace and its networking resources."""
+    return _run_script([ns_name, "--mode", "delete", "--no-gc"], stdscr)
 
 
 # ── Main TUI loop ─────────────────────────────────────────────────────
 
+def _confirm(stdscr, msg: str) -> bool:
+    h, w = stdscr.getmaxyx()
+    stdscr.attron(curses.A_BOLD | curses.A_REVERSE)
+    stdscr.addstr(h // 2, max(0, (w - len(msg)) // 2), msg[:w])
+    stdscr.attroff(curses.A_BOLD | curses.A_REVERSE)
+    stdscr.refresh()
+    return stdscr.getch() in (ord("y"), ord("Y"))
+
+
 def tui(stdscr):
     curses.curs_set(0)
-
-    configs = find_configs()
+    h, _ = stdscr.getmaxyx()
+    visible = max(1, h - 4)
     selected = 0
     list_scroll = 0
     detail_scroll = 0
-    status = ""  # message for the next _draw() cycle
+    status = ""
 
+    def refresh_items():
+        cfgs = find_configs()
+        orphaned = find_orphaned_sessions(cfgs)
+        return cfgs, orphaned, cfgs + orphaned + [None]
+
+    configs, orphaned, current_items = refresh_items()
     if not configs:
-        status = f"No configs found — press n to create one"
-
-    h, _ = stdscr.getmaxyx()
-    visible = max(1, h - 4)
-
-    # Check for stale/leaked sessions on startup — offer immediate cleanup
-    stale = get_stale_sessions()
-    if stale:
-        status = f"WARNING: {len(stale)} stale session(s) detected! Press 'd' to delete, Enter to recover"
-
-    def items_len():
-        return len(configs) + len(stale) + 1
+        status = "No configs found — press n to create one"
 
     while True:
-
-        # Combine configs and stale sessions for the list
-        current_items = [c for c in configs] + stale + [None]
-
         _draw(stdscr, current_items, selected, list_scroll, detail_scroll, status)
+        status = ""
         key = stdscr.getch()
 
-        # ── Navigation (robust: support curses keys + numeric fallbacks) ──
+        n_items = len(current_items)
+
         if key in (curses.KEY_UP, 259, 57399, ord("k"), ord("K")):
             if selected > 0:
                 selected -= 1
@@ -654,7 +515,7 @@ def tui(stdscr):
                     list_scroll = selected
 
         elif key in (curses.KEY_DOWN, 261, 57400, ord("j"), ord("J")):
-            if selected < items_len() - 1:
+            if selected < n_items - 1:
                 selected += 1
                 detail_scroll = 0
                 if selected >= list_scroll + visible:
@@ -667,58 +528,36 @@ def tui(stdscr):
             detail_scroll += visible
 
         elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER):
-            chosen_item = current_items[selected]
+            item = current_items[selected]
 
-            if chosen_item is None:
-                # Launch without VPN — exit curses so shell gets the raw TTY
+            if item is None:
                 curses.endwin()
-                shells_found = False
-                last_exit = 0
-                for _shell in ["fish", "bash", "sh"]:
+                for _sh in ["fish", "bash", "sh"]:
                     try:
-                        _proc = subprocess.run([_shell])
-                        last_exit = _proc.returncode
-                        shells_found = True
+                        subprocess.run([_sh])
                         break
                     except FileNotFoundError:
                         continue
-                if not shells_found:
-                    curses.curs_set(0)
-                    stdscr.refresh()
-                    curses.doupdate()
-                    status = "ERROR: no shell available (fish/bash/sh not found)"
-                elif last_exit != 0:
-                    _refresh_tui(stdscr)
-                    status = f"Shell exited with code {last_exit}"
-                else:
-                    _refresh_tui(stdscr)
-                continue
+                _refresh_tui(stdscr)
 
-            elif isinstance(chosen_item, StaleSession):  # Issue #12 fix: typed discriminator
-                # Recover stale session — use subprocess to capture errors
-                result = recover_session(chosen_item.ns_name, stdscr)
-                if result:
-                    status = f"Recovery failed: {result}"
-                continue
+            elif isinstance(item, StaleSession):
+                status = f"Orphaned namespace — press d to delete."
 
             else:
-                # Block duplicate sessions — same config can only run once
-                active_ns = find_active_session(chosen_item)
-                if active_ns:
-                    result = recover_session(active_ns, stdscr)
-                    if result:
-                        status = f"Attach failed: {result}"
-                    continue
-                result = launch_session(chosen_item, stdscr)
-                if result:
-                    status = f"Launch failed: {result}"
-                continue
+                # Config: attach if namespace exists, launch if not
+                if item.ns_name:
+                    err = attach_session(item.ns_name, stdscr)
+                else:
+                    err = launch_session(item, stdscr)
+                if err:
+                    status = err
+            configs, orphaned, current_items = refresh_items()
+            selected = min(selected, len(current_items) - 1)
 
         elif key == ord("n"):
             new_cfg, status = _action_new(stdscr)
             if new_cfg:
-                configs = find_configs()
-                # Select the newly created config
+                configs, orphaned, current_items = refresh_items()
                 try:
                     selected = next(i for i, c in enumerate(configs) if c.path == new_cfg.path)
                 except StopIteration:
@@ -727,71 +566,55 @@ def tui(stdscr):
         elif key == ord("e"):
             if selected < len(configs):
                 updated, status = _action_edit(stdscr, configs[selected])
-                configs[selected] = updated
+                from dataclasses import replace as dc_replace
+                configs[selected] = dc_replace(updated)
+                current_items = configs + orphaned + [None]
             else:
-                status = "Nothing to edit."
+                status = "Select a config to edit."
 
         elif key == ord("d"):
-            # Delete config (normal) OR stale session
-            if selected >= len(configs) and selected < items_len() - 1:
-                # Focused on a stale session — delete that one immediately
-                stale_idx = selected - len(configs)
-                if 0 <= stale_idx < len(stale):
-                    s = stale[stale_idx]
-                    h, w = stdscr.getmaxyx()
-                    msg = f" Delete orphaned '{s.ns_name}'? (y/N) ".center(w)[:w]
-                    stdscr.attron(curses.A_BOLD | curses.A_REVERSE)
-                    stdscr.addstr(h // 2, max(0, (w - len(msg)) // 2), msg.ljust(w)[:w])
-                    stdscr.attroff(curses.A_BOLD | curses.A_REVERSE)
-                    stdscr.refresh()
-
-                    confirm = stdscr.getch()
-                    if confirm in (ord("y"), ord("Y")):
-                        # Remove namespace
-                        subprocess.run(["ip", "netns", "del", s.ns_name], capture_output=True)
-                        # Remove tracker file
-                        tracker_file = TRACKER_DIR / s.ns_name
-                        if tracker_file.is_file():
-                            tracker_file.unlink()
-                        stale.pop(stale_idx)
-                        selected = min(selected, items_len() - 1)
-                        status = f"Removed orphaned session: {s.ns_name}"
-                    else:
-                        status = "Deletion cancelled."
-                continue
-
-            elif selected < len(configs):
-                status = _action_delete(stdscr, configs[selected])
-                if status.startswith("Deleted"):
-                    configs = find_configs()
-                    selected = min(selected, items_len() - 1)
-            else:
+            item = current_items[selected]
+            if item is None:
                 status = "Nothing to delete."
-
-        elif key == ord("m"):
-            if selected < len(configs):
-                cfg = configs[selected]
-                if not cfg.link_iface:
-                    status = "No equipment interface configured in this config."
+            elif isinstance(item, StaleSession):
+                if _confirm(stdscr, f" Delete orphaned '{item.ns_name}'? (y/N) "):
+                    subprocess.run(["ip", "netns", "del", item.ns_name], capture_output=True)
+                    (TRACKER_DIR / item.ns_name).unlink(missing_ok=True)
+                    status = f"Deleted {item.ns_name}"
                 else:
-                    status = f"Starting equipment session for '{cfg.label}'..."
-                    result = launch_session(cfg, stdscr)
-                    if result:
-                        status = f"Equipment session failed: {result}"
-                    continue
+                    status = "Cancelled."
+                configs, orphaned, current_items = refresh_items()
+                selected = min(selected, len(current_items) - 1)
+            elif item.ns_name:
+                # Config has a namespace — delete the namespace
+                if _confirm(stdscr, f" Delete namespace '{item.ns_name}'? (y/N) "):
+                    err = delete_session(item.ns_name, stdscr)
+                    status = err if err else f"Namespace {item.ns_name} deleted."
+                else:
+                    status = "Cancelled."
+                configs, orphaned, current_items = refresh_items()
+                selected = min(selected, len(current_items) - 1)
             else:
-                status = "Nothing to link."
+                # Config with no namespace — delete the config file
+                status = _action_delete(stdscr, item)
+                if status.startswith("Deleted"):
+                    configs, orphaned, current_items = refresh_items()
+                    selected = min(selected, len(current_items) - 1)
 
         elif key == ord("x"):
-            # Bulk cleanup ALL stale sessions (immediate, no recovery)
-            if stale:
-                status = _cleanup_stale_sessions(stdscr, stale)
-                stale = get_stale_sessions()  # refresh list after cleanup
-                selected = min(selected, items_len() - 1)
+            all_ns = [c.ns_name for c in configs if c.ns_name] + [s.ns_name for s in orphaned]
+            if not all_ns:
+                status = "No namespaces to delete."
+            elif _confirm(stdscr, f" Delete ALL {len(all_ns)} namespace(s)? (y/N) "):
+                for ns in all_ns:
+                    delete_session(ns, stdscr)
+                status = f"Deleted {len(all_ns)} namespace(s)."
+                configs, orphaned, current_items = refresh_items()
+                selected = min(selected, len(current_items) - 1)
             else:
-                status = "No stale sessions to clean up."
+                status = "Cancelled."
 
-        elif key in (ord("q"), ord("Q"), 27):
+        elif key == ord("q") or key == 27:
             return
 
         elif key == curses.KEY_RESIZE:

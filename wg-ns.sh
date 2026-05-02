@@ -331,7 +331,7 @@ setup_veth_link() {
 # ── Argument Parsing ─────────────────────────────────────────────────
 
 if [ $# -lt 1 ]; then
-    echo "[Error] Usage: wg-ns.sh <config.conf> [--link <interface>] [--mode restore|exec] [--cmd <command>]" >&2
+    echo "[Error] Usage: wg-ns.sh <config.conf> [--link <interface>] [--mode attach|delete|exec] [--cmd <command>]" >&2
     exit 1
 fi
 CONF_PATH="$1"
@@ -349,39 +349,29 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Skip GC entirely when restoring a specific session (user already knows which one)
-if [ "$MODE" = "restore" ]; then
-    NO_GC=1
-fi
+# restore is a legacy alias for attach
+[ "$MODE" = "restore" ] && MODE="attach"
 
-# ── Restore Helper — attach to an existing namespace shell ────────────
-# Reads metadata from tracker, updates PARENT_PID (preserving CONF/LINK), then execs.
-_do_restore() {
+# Skip GC in non-launch modes
+case "$MODE" in attach|delete|exec) NO_GC=1 ;; esac
+
+# ── Attach Helper — open a shell in an existing namespace ─────────────
+# Namespace persists after shell exits. Only updates PARENT_PID in tracker.
+_do_attach() {
     local _target_ns="$1"
     local _tracker_file="${TRACKER}/${_target_ns}"
 
     _existing_conf=$(grep "^CONF=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
     _existing_link=$(grep "^LINK=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
 
-    # Update tracker with current PID
+    # Update tracker PID so TUI can show "attached" state
     { echo "PARENT_PID=$$"
       [ -n "$_existing_conf" ] && echo "CONF=$_existing_conf"
       [ -n "$_existing_link" ] && echo "LINK=$_existing_link"
     } > "$_tracker_file"
 
-    # Restore global state so cleanup functions can do their job
     NS_NAME="$_target_ns"
-    WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
-    BRIDGE_HOST_IFACE=$(short_name "vbg" "$NS_NAME")
-    OUT_IFACE=$(ip -4 route show default | awk '/^default/ {print $5; exit}')
-    if [ -n "$_existing_link" ]; then
-        _eq_sfx=$(short_name "eq" "$NS_NAME")
-        LINK_VETH_HOST="eqh_${_eq_sfx}"
-    fi
-
-    trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link; ip netns del "$NS_NAME" 2>/dev/null || true' EXIT INT TERM
-
-    echo "[Attached to existing session: ${NS_NAME}]" >&2
+    echo "[Attaching shell to namespace: ${NS_NAME}]" >&2
 
     if command -v fish >/dev/null 2>&1; then
         ip netns exec "$NS_NAME" fish
@@ -390,6 +380,12 @@ _do_restore() {
     else
         ip netns exec "$NS_NAME" sh
     fi
+
+    # Shell exited — clear PARENT_PID so TUI shows namespace as idle (not attached)
+    { echo "PARENT_PID="
+      [ -n "$_existing_conf" ] && echo "CONF=$_existing_conf"
+      [ -n "$_existing_link" ] && echo "LINK=$_existing_link"
+    } > "$_tracker_file"
 }
 
 # ── Garbage Collection (Stale Session Sweep) ─────────────────────────
@@ -610,65 +606,75 @@ if [ "$MODE" = "exec" ]; then
     exit $EXIT_CODE
 fi
 
-# ── Mode: Restore (Attach to existing leaked session) ────────────────
-if [ "$MODE" = "restore" ]; then
-    # CONF_PATH holds the namespace name (first positional arg, consumed at parse time)
+# ── Mode: Attach (open shell in existing namespace) ───────────────────
+if [ "$MODE" = "attach" ]; then
     _target_ns="${CONF_PATH}"
-    if [ -z "$_target_ns" ]; then
-        echo "[Error] No namespace name specified for restore." >&2
-        exit 1
-    fi
-
-    _tracker_file="${TRACKER}/${_target_ns}"
-    if [ ! -f "$_tracker_file" ]; then
-        echo "[Error] Tracker file not found for session: ${_target_ns}" >&2
-        exit 1
-    fi
-
-    # Check if namespace actually exists on the system
     if ! ip netns list | grep -q "^${_target_ns}[[:space:]]"; then
-        echo "[Error] Namespace '${_target_ns}' does not exist. Cannot restore." >&2
+        echo "[Error] Namespace '${_target_ns}' does not exist." >&2
         exit 1
     fi
+    if [ ! -f "${TRACKER}/${_target_ns}" ]; then
+        echo "[Error] No tracker file for namespace '${_target_ns}'." >&2
+        exit 1
+    fi
+    _do_attach "$_target_ns" || exit 1
+    exit 0
+fi
 
-    _do_restore "$_target_ns" || exit 1
+# ── Mode: Delete (tear down namespace and all its resources) ──────────
+if [ "$MODE" = "delete" ]; then
+    _target_ns="${CONF_PATH}"
+    NS_NAME="$_target_ns"
+    BRIDGE_HOST_IFACE=$(short_name "vbg" "$NS_NAME")
+    OUT_IFACE=$(ip -4 route show default | awk '/^default/ {print $5; exit}')
+    _tracker_file="${TRACKER}/${_target_ns}"
+    if [ -f "$_tracker_file" ]; then
+        _del_conf=$(grep "^CONF=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
+        _del_link=$(grep "^LINK=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
+        if [ -n "$_del_link" ]; then
+            _eq_sfx=$(short_name "eq" "$NS_NAME")
+            LINK_VETH_HOST="eqh_${_eq_sfx}"
+        fi
+        if [ -n "$_del_conf" ] && ip netns list | grep -q "^${_target_ns}[[:space:]]"; then
+            ip netns exec "$_target_ns" wg-quick down "$_del_conf" 2>/dev/null || true
+        fi
+    fi
+    echo "[Deleting namespace: ${NS_NAME}]" >&2
+    cleanup_tracker
+    cleanup_host_bridge
+    cleanup_veth_link
+    ip netns del "$NS_NAME" 2>/dev/null || true
     exit 0
 fi
 
 # ── Setup: New Session (Launch Mode) ─────────────────────────────────
 
-NS_NAME="wg-$(basename "$CONF_PATH" .conf)-$$"
+NS_NAME="$(basename "$CONF_PATH" .conf)"
 WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
-trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link' EXIT INT TERM
+
+# EXIT trap only fires on failure (SETUP_DONE=0). On success the namespace persists.
+SETUP_DONE=0
+trap 'if [ "$SETUP_DONE" = "0" ]; then cleanup_tracker; cleanup_host_bridge; cleanup_veth_link; ip netns del "$NS_NAME" 2>/dev/null || true; fi' EXIT INT TERM
 
 echo "[=== Starting session: $NS_NAME ===]" >&2
 echo "[Config: ${CONF_PATH}]" >&2
 if [ -n "$LINK_IFACE" ]; then echo "[Equipment Link: ${LINK_IFACE}]" >&2; fi
 
-# Verify config file exists before proceeding
 if [ ! -f "$CONF_PATH" ]; then
     echo "[Error] Config file not found: ${CONF_PATH}" >&2
     exit 1
 fi
 
-mkdir -p "$WORKDIR"
-
-# Check for an already-running session with the same config
-for _entry in "${TRACKER}/"*; do
-    [ -f "$_entry" ] || continue
-    case "$(basename "$_entry")" in *veth*|*.pid*) continue ;; esac
-    _entry_conf=$(grep "^CONF=" "$_entry" 2>/dev/null | cut -d= -f2-)
-    [ "$_entry_conf" = "$CONF_PATH" ] || continue
-    _existing_ns=$(basename "$_entry")
-    if ip netns list | grep -q "^${_existing_ns}[[:space:]]"; then
-        _entry_pid=$(grep "^PARENT_PID=" "$_entry" 2>/dev/null | cut -d= -f2-)
-        if [ -n "$_entry_pid" ] && kill -0 "$_entry_pid" 2>/dev/null; then
-            echo "[Error] Session already running for $(basename "$CONF_PATH"): ${_existing_ns} (PID ${_entry_pid})" >&2
-            echo "        Attach: wg-ns.sh ${_existing_ns} --mode restore" >&2
-            exit 2
-        fi
+# Namespace already exists — attach instead of creating a new one
+if ip netns list | grep -q "^${NS_NAME}[[:space:]]"; then
+    if [ -f "${TRACKER}/${NS_NAME}" ]; then
+        echo "[Namespace already exists, attaching]" >&2
+        _do_attach "$NS_NAME"
+        exit 0
     fi
-done
+fi
+
+mkdir -p "$WORKDIR"
 
 # 0. Create the network namespace
 echo "[Creating network namespace: ${NS_NAME}]" >&2
@@ -773,37 +779,12 @@ if [ -n "$LINK_IFACE" ]; then
     setup_veth_link || echo "[Warning] Equipment link setup failed, continuing without it]" >&2
 fi
 
-# Write tracker file so Garbage Collector knows who owns it now (Issue #17: include CONF + LINK)
-{ echo "PARENT_PID=$$"; echo "CONF=$CONF_PATH"; [ -n "$LINK_IFACE" ] && echo "LINK=$LINK_IFACE"; } > "${TRACKER}/${NS_NAME}"
-echo "[Session tracking: ${TRACKER}/${NS_NAME}]" >&2
+# Write tracker — PARENT_PID empty until first attach
+{ echo "PARENT_PID="; echo "CONF=$CONF_PATH"; [ -n "$LINK_IFACE" ] && echo "LINK=$LINK_IFACE"; } > "${TRACKER}/${NS_NAME}"
 
-# ── Pre-shell diagnostic (verify network state) ──────────────────────
-echo "[=== Network diagnostics ===]" >&2
-ip -n "$NS_NAME" addr show 2>&1 >&2 || true
-ip -n "$NS_NAME" route show 2>&1 >&2 || true
-ip -n "$NS_NAME" link show 2>&1 >&2 || true
-echo "[==========================]" >&2
+# Setup complete — namespace persists from here on; trap is now a no-op
+SETUP_DONE=1
+echo "[Namespace ready: ${NS_NAME}]" >&2
 
-# 4. Launch Shell inside namespace
-echo "[=== Entering interactive shell ===]" >&2
-env WG_WORKDIR="$WORKDIR" ip netns exec "$NS_NAME" sh -c '
-    # Restore DNS using fallback chain (fixes H2: no silent broken DNS)
-    dns_restore() {
-        local _workdir="${1:-}"
-        [ -n "${_workdir}" ] && [ -f "${_workdir}/dns.bak" ] && cp "${_workdir}/dns.bak" /etc/resolv.conf 2>/dev/null && return 0
-        [ -n "${_workdir}" ] && [ -f "${_workdir}/resolv.bootstrap" ] && cp "${_workdir}/resolv.bootstrap" /etc/resolv.conf 2>/dev/null && return 0
-        printf "nameserver 8.8.8.8\nnameserver 1.1.1.1\n" > /etc/resolv.conf 2>/dev/null || true
-    }
-    
-    dns_restore "${WG_WORKDIR:-}"
-
-    PS1="\[01;32m\]wg:\[00m\] \w \$ "
-
-    if command -v fish >/dev/null 2>&1; then
-        exec fish
-    elif command -v bash >/dev/null 2>&1; then
-        exec bash
-    else
-        exec sh
-    fi
-'
+# 4. Attach shell into namespace (first use, same path as --mode attach)
+_do_attach "$NS_NAME"
