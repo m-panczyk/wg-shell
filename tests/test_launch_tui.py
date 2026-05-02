@@ -12,35 +12,44 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import launch
 
 
+def _mock_stdscr():
+    m = MagicMock()
+    m.getmaxyx.return_value = (24, 80)
+    return m
+
+
 class TestLaunchSessionNoPipes(unittest.TestCase):
     """Core: subprocess.run called WITHOUT stdout/stderr PIPE args."""
 
+    @patch("launch.curses.endwin")
     @patch("launch.subprocess.run")
-    def test_no_stdout_pipe(self, mock_run):
+    def test_no_stdout_pipe(self, mock_run, _endwin):
+        mock_run.return_value = MagicMock(returncode=0)
         cfg = launch.WgConfig(path=Path("/tmp/x.conf"), label="t", description="T", ip="", access="")
-        launch.launch_session(cfg, MagicMock())
+        launch.launch_session(cfg, _mock_stdscr())
         kwargs = mock_run.call_args[1]
         self.assertNotIn("stdout", kwargs)
 
+    @patch("launch.curses.endwin")
     @patch("launch.subprocess.run")
-    def test_no_stderr_pipe(self, mock_run):
+    def test_no_stderr_pipe(self, mock_run, _endwin):
+        mock_run.return_value = MagicMock(returncode=0)
         cfg = launch.WgConfig(path=Path("/tmp/x.conf"), label="t", description="T", ip="", access="")
-        launch.launch_session(cfg, MagicMock())
+        launch.launch_session(cfg, _mock_stdscr())
         kwargs = mock_run.call_args[1]
         self.assertNotIn("stderr", kwargs)
 
     def test_no_pipes_via_source(self):
         """Read source code to confirm PIPEs are gone (cross-check against mocks)."""
         src = Path(launch.__file__).read_text()
-        # launch_session should NOT have subprocess.PIPE or stdout=subprocess.PIPE
-        # Find the launch_session function
         start = src.index("def launch_session")
-        end = src.index("\ndef recover_session", start)
+        end = src.index("\ndef attach_session", start)
         func_src = src[start:end]
         self.assertNotIn("subprocess.PIPE", func_src, "launch_session must not use PIPEs")
 
+    @patch("launch.curses.endwin")
     @patch("launch.subprocess.run")
-    def test_timeout_cleans_up(self, mock_run):
+    def test_timeout_cleans_up(self, mock_run, _endwin):
         def _side_effect(cmd, **kw):
             if cmd[0].endswith("wg-ns.sh"):
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=300)
@@ -48,41 +57,45 @@ class TestLaunchSessionNoPipes(unittest.TestCase):
         mock_run.side_effect = _side_effect
 
         cfg = launch.WgConfig(path=Path("/tmp/x.conf"), label="test", description="T", ip="", access="")
-        result = launch.launch_session(cfg, MagicMock())
+        result = launch.launch_session(cfg, _mock_stdscr())
         self.assertIn("timed out", result.lower())
 
+    @patch("launch.curses.endwin")
     @patch("launch.subprocess.run")
-    def test_exit_code_1_error(self, mock_run):
+    def test_exit_code_1_error(self, mock_run, _endwin):
         mock_run.return_value = MagicMock(returncode=1)
         cfg = launch.WgConfig(path=Path("/tmp/x.conf"), label="t", description="T", ip="", access="")
-        result = launch.launch_session(cfg, MagicMock())
+        result = launch.launch_session(cfg, _mock_stdscr())
         self.assertIn("exited with code", result)
 
+    @patch("launch.curses.endwin")
     @patch("launch.subprocess.run")
-    def test_exit_code_0_success(self, mock_run):
+    def test_exit_code_0_success(self, mock_run, _endwin):
         mock_run.return_value = MagicMock(returncode=0)
         cfg = launch.WgConfig(path=Path("/tmp/x.conf"), label="t", description="T", ip="", access="")
-        result = launch.launch_session(cfg, MagicMock())
+        result = launch.launch_session(cfg, _mock_stdscr())
         self.assertEqual(result, "")
 
+    @patch("launch.curses.endwin")
     @patch("launch.subprocess.run")
-    def test_file_not_found(self, mock_run):
+    def test_file_not_found(self, mock_run, _endwin):
         mock_run.side_effect = FileNotFoundError()
         cfg = launch.WgConfig(path=Path("/tmp/x.conf"), label="t", description="T", ip="", access="")
-        result = launch.launch_session(cfg, MagicMock())
+        result = launch.launch_session(cfg, _mock_stdscr())
         self.assertIn("not found", result)
 
+    @patch("launch.curses.endwin")
     @patch("launch.subprocess.run")
-    def test_permission_error(self, mock_run):
+    def test_permission_error(self, mock_run, _endwin):
         mock_run.side_effect = PermissionError()
         cfg = launch.WgConfig(path=Path("/tmp/x.conf"), label="t", description="T", ip="", access="")
-        result = launch.launch_session(cfg, MagicMock())
+        result = launch.launch_session(cfg, _mock_stdscr())
         self.assertIn("permission denied", result.lower())
 
-    def test_link_flag_passed(self):
+    @patch("launch.curses.endwin")
+    def test_link_flag_passed(self, _endwin):
         """When link_iface is set, --link flag must be in the cmd list."""
         cmd_list = []
-        original_run = subprocess.run
 
         def capture_run(cmd, **kw):
             cmd_list.extend(cmd)
@@ -90,21 +103,21 @@ class TestLaunchSessionNoPipes(unittest.TestCase):
 
         with patch.object(subprocess, "run", side_effect=capture_run):
             cfg = launch.WgConfig(path=Path("/tmp/x.conf"), label="t", description="T", ip="", access="", link_iface="eth1")
-            launch.launch_session(cfg, MagicMock())
+            launch.launch_session(cfg, _mock_stdscr())
 
         self.assertIn("--link", cmd_list)
         self.assertIn("eth1", cmd_list)
 
 
-class TestRecoverSessionNoPipes(unittest.TestCase):
+class TestAttachSessionNoPipes(unittest.TestCase):
 
     def test_no_pipes_via_source(self):
         """Read source to confirm PIPEs are gone."""
         src = Path(launch.__file__).read_text()
-        start = src.index("def recover_session")
-        end = src.index("\n# ── Main TUI loop", start)
+        start = src.index("def attach_session")
+        end = src.index("\ndef delete_session", start)
         func_src = src[start:end]
-        self.assertNotIn("subprocess.PIPE", func_src, "recover_session must not use PIPEs")
+        self.assertNotIn("subprocess.PIPE", func_src, "attach_session must not use PIPEs")
 
 
 class TestStaleSession(unittest.TestCase):
@@ -139,11 +152,8 @@ class TestTUIDrawing(unittest.TestCase):
 
     def test_bare_shell_detail(self):
         """Bare shell (None sentinel) renders without crash — skip curses deps."""
-        # We can't call _draw() without a real TTY (curses.ACS_VLINE missing)
-        # But we can verify the detail text logic directly
         from launch import _detail_lines, StaleSession
 
-        # None sentinel → bare shell details are hardcoded in _draw
         items = [None]
         selected_item = items[0]
         is_stale = isinstance(selected_item, StaleSession) if selected_item else False

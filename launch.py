@@ -64,6 +64,7 @@ class WgConfig:
 class StaleSession:
     """Namespace with no matching config file (truly orphaned)."""
     ns_name: str
+    config_path: str | None = None
 
 
 def _parse_config(path: Path) -> WgConfig:
@@ -457,7 +458,7 @@ def _run_script(args: list[str], stdscr) -> str:
     except Exception as exc:
         return str(exc)
     _refresh_tui(stdscr)
-    return "" if proc.returncode == 0 else f"Exit code {proc.returncode}"
+    return "" if proc.returncode == 0 else f"wg-ns.sh exited with code {proc.returncode}"
 
 
 def launch_session(cfg: WgConfig, stdscr) -> str:
