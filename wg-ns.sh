@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wg-shell namespace engine — portable Linux script (requires bash)
-# Usage: wg-ns.sh <config.conf> [--link <interface>] [--mode restore]
+# Usage: wg-ns.sh <config.conf> [--link <iface>] [--mode attach|delete|exec] [--cmd <cmd>] [--no-gc]
 # Portability target: any modern Linux distro with bash (systemd, Alpine, etc.)
 
 set -eu
@@ -432,10 +432,10 @@ if [ "$NO_GC" != "1" ]; then
         # Skip helper files or veth sub-entries
         case "$ns_file" in *veth*|*.pid*) continue ;; esac
 
-        parent_pid=$(cat "$entry" 2>/dev/null || echo "")
+        parent_pid=$(grep "^PARENT_PID=" "$entry" 2>/dev/null | cut -d= -f2- || echo "")
 
         # Does the namespace still exist on the system?
-        if ip netns list | grep -q "^${ns_file}"; then
+        if ip netns list | grep -q "^${ns_file}[[:space:]]"; then
 
             # Is the owner process still alive?
             if [ -n "$parent_pid" ] && kill -0 "$parent_pid" 2>/dev/null; then
@@ -496,7 +496,7 @@ EOF3
                                     [ -z "$ns_entry" ] && continue
                                     ns="${ns_entry##*. }"
                                     MODE="restore" CONF_PATH="" LINK_IFACE="" NS_NAME="$ns" \
-                                        _do_restore "$ns" || true
+                                        _do_attach "$ns" || true
                                 done <<EOF2
 $stale_ns_list
 EOF2
@@ -508,7 +508,7 @@ EOF2
                                 target=$(printf "%s\n" "$stale_ns_list" | sed -n "${CHOICE}p")
                                 if [ -n "$target" ]; then
                                     ns="${target##*. }"
-                                    _do_restore "$ns" || true
+                                    _do_attach "$ns" || true
                                 else
                                     echo "[Invalid selection: $CHOICE]" >&2
                                 fi
@@ -708,7 +708,7 @@ if ! ip netns add "$NS_NAME"; then
     exit 1
 fi
 
-if ! ip netns list | grep -q "^${NS_NAME}"; then
+if ! ip netns list | grep -q "^${NS_NAME}[[:space:]]"; then
     echo "[Error] Namespace '${NS_NAME}' appears not to exist after creation." >&2
     exit 1
 fi
@@ -761,13 +761,6 @@ fi
 
 # 0e. Bootstrap DNS so wg-quick's helper can resolve peers
 bootstrap_namespace_dns
-
-# Pre-wg-quick diagnostic — verify veth0 is up with IP BEFORE wg-quick
-echo "[=== Pre-wg-quick diagnostics ===]" >&2
-ip -n "$NS_NAME" link show 2>&1 >&2 || true
-ip -n "$NS_NAME" addr show 2>&1 >&2 || true
-ip -n "$NS_NAME" route show 2>&1 >&2 || true
-echo "[============================]" >&2
 
 # 1. Bring up WireGuard inside the namespace
 echo "[Starting WireGuard with: ${CONF_PATH}]" >&2
