@@ -170,7 +170,7 @@ cleanup_veth_link() {
     echo "[Cleaning up equipment VETH link: $LINK_VETH_HOST]" >&2
 
     # Remove namespace-side interface (if namespace still exists)
-    if ip netns list 2>/dev/null | grep -q "^${NS_NAME}[[:space:]]"; then
+    if ip netns list 2>/dev/null | grep -qE "^${NS_NAME}( |$)"; then
         ip -n "$NS_NAME" link del eq0 2>/dev/null || true
     fi
 
@@ -435,7 +435,7 @@ if [ "$NO_GC" != "1" ]; then
         parent_pid=$(grep "^PARENT_PID=" "$entry" 2>/dev/null | cut -d= -f2- || echo "")
 
         # Does the namespace still exist on the system?
-        if ip netns list | grep -q "^${ns_file}[[:space:]]"; then
+        if ip netns list | grep -qE "^${ns_file}( |$)"; then
 
             # Is the owner process still alive?
             if [ -n "$parent_pid" ] && kill -0 "$parent_pid" 2>/dev/null; then
@@ -633,7 +633,7 @@ fi
 # ── Mode: Attach (open shell in existing namespace) ───────────────────
 if [ "$MODE" = "attach" ]; then
     _target_ns="${CONF_PATH}"
-    if ! ip netns list | grep -q "^${_target_ns}[[:space:]]"; then
+    if ! ip netns list | grep -qE "^${_target_ns}( |$)"; then
         echo "[Error] Namespace '${_target_ns}' does not exist." >&2
         exit 1
     fi
@@ -659,7 +659,7 @@ if [ "$MODE" = "delete" ]; then
             _eq_sfx=$(short_name "eq" "$NS_NAME")
             LINK_VETH_HOST="eqh_${_eq_sfx}"
         fi
-        if [ -n "$_del_conf" ] && ip netns list | grep -q "^${_target_ns}[[:space:]]"; then
+        if [ -n "$_del_conf" ] && ip netns list | grep -qE "^${_target_ns}( |$)"; then
             ip netns exec "$_target_ns" wg-quick down "$_del_conf" 2>/dev/null || true
         fi
     fi
@@ -690,7 +690,7 @@ if [ ! -f "$CONF_PATH" ]; then
 fi
 
 # Namespace already exists — attach instead of creating a new one
-if ip netns list | grep -q "^${NS_NAME}[[:space:]]"; then
+if ip netns list | grep -qE "^${NS_NAME}( |$)"; then
     if [ -f "${TRACKER}/${NS_NAME}" ]; then
         echo "[Namespace already exists, attaching]" >&2
         _do_attach "$NS_NAME"
@@ -708,7 +708,7 @@ if ! ip netns add "$NS_NAME"; then
     exit 1
 fi
 
-if ! ip netns list | grep -q "^${NS_NAME}[[:space:]]"; then
+if ! ip netns list | grep -qE "^${NS_NAME}( |$)"; then
     echo "[Error] Namespace '${NS_NAME}' appears not to exist after creation." >&2
     exit 1
 fi
