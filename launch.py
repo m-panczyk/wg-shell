@@ -2,6 +2,7 @@
 """TUI launcher: pick a WireGuard config, drop into network namespace shell."""
 
 import curses
+import hashlib
 import os
 import shutil
 import subprocess
@@ -12,6 +13,12 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).parent.resolve()
 CONFIGS_DIR = SCRIPT_DIR / "configs"
 TRACKER_DIR = SCRIPT_DIR / ".wg-tracker"
+
+
+def config_ns_name(path: Path) -> str:
+    """Deterministic namespace name: stem + 6-char hash of full path."""
+    h = hashlib.md5(str(path).encode()).hexdigest()[:6]
+    return f"{path.stem}-{h}"
 REDACTED = "*** redacted ***"
 SENSITIVE_KEYS = {"privatekey", "presharedkey"}
 
@@ -45,7 +52,7 @@ class WgConfig:
     access: str
     link_iface: str = ""
     raw_sections: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)
-    ns_name: str | None = None   # active namespace name (= path.stem) if namespace exists
+    ns_name: str | None = None   # active namespace name if namespace exists
     ns_attached: bool = False    # True if a shell is currently attached
 
     @property
@@ -131,7 +138,7 @@ def find_configs() -> list[WgConfig]:
     configs: list[WgConfig] = []
     for path in sorted(CONFIGS_DIR.rglob("*.conf")):
         base = _parse_config(path)
-        ns = path.stem  # deterministic: wg-k8s.conf → wg-k8s
+        ns = config_ns_name(path)
         meta = trackers.get(ns)
 
         if meta is not None and ns in live and meta.get("CONF") == str(path):

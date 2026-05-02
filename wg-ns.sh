@@ -514,7 +514,7 @@ fi
 
 # ── Exec Mode — setup ns + WG, run a single command, then cleanup ────
 if [ "$MODE" = "exec" ]; then
-    NS_NAME="wg-$(basename "$CONF_PATH" .conf)-$$"
+    NS_NAME="$(basename "$CONF_PATH" .conf)-$(printf '%s' "$CONF_PATH" | md5sum | cut -c1-6)"
     WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
     
     # Ensure EXIT trap runs even though we don't exec shell
@@ -649,7 +649,7 @@ fi
 
 # ── Setup: New Session (Launch Mode) ─────────────────────────────────
 
-NS_NAME="$(basename "$CONF_PATH" .conf)"
+NS_NAME="$(basename "$CONF_PATH" .conf)-$(printf '%s' "$CONF_PATH" | md5sum | cut -c1-6)"
 WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
 
 # EXIT trap only fires on failure (SETUP_DONE=0). On success the namespace persists.
