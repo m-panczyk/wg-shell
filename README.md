@@ -26,14 +26,14 @@ To configure USB-connected devices (PLCs, switches) while keeping internet on th
    ```
    If `Address` is omitted, defaults to `192.168.5.x/24`. The IPs are auto-derived: host=network+1, ns=gateway+2 (e.g., `/24` → 192.168.5.1/24 host, 192.168.5.2/24 ns).
 
-2. Launch and press **m** (multi-link) to start the equipment session.
+2. Launch normally — equipment link is enabled automatically when the config contains a `[Link]` section.
 3. The shell will have `wg0` for VPN traffic and `eq0` (VETH link) for direct equipment access.
 
 ## Architecture
 
 * **`launch.py`**: Python TUI for config discovery, parsing, and workflow.
 * **`wg-ns.sh`**: Strict POSIX shell engine handling namespace lifecycle, routing, and DNS preservation.
-* **`.wg-tracker/`**: Session state directory for tracking active/orphaned namespaces.
+* **`/run/wg-shell`** (or `$WG_SHELL_TRACKER`): Session state directory for tracking active/orphaned namespaces.
 
 ## Troubleshooting
 
