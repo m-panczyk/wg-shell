@@ -54,7 +54,7 @@ cleanup_tracker() {
 
 # Generate a short unique name ≤13 chars from input, prepend prefix.
 # Linux interface names have a 15-char limit (including null).
-# We use sha256 truncated to 8 hex chars → deterministic + collision-safe.
+# We use md5sum truncated to 8 hex chars → deterministic, collision-safe for naming.
 short_name() {
     _prefix="$1"
     _input="$2"
@@ -145,9 +145,11 @@ setup_host_bridge() {
     # Use -C (check) first so the rule is idempotent across sessions
     iptables -t nat -C POSTROUTING -s "$BRIDGE_NET" -o "$OUT_IFACE" -j MASQUERADE 2>/dev/null || \
         iptables -t nat -A POSTROUTING -s "$BRIDGE_NET" -o "$OUT_IFACE" -j MASQUERADE
-    # Allow forwarding from bridge to outbound interface
+    # Allow forwarding from bridge to outbound interface and return traffic
     iptables -C FORWARD -i "$BRIDGE_HOST_IFACE" -o "$OUT_IFACE" -j ACCEPT 2>/dev/null || \
         iptables -A FORWARD -i "$BRIDGE_HOST_IFACE" -o "$OUT_IFACE" -j ACCEPT
+    iptables -C FORWARD -i "$OUT_IFACE" -o "$BRIDGE_HOST_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+        iptables -A FORWARD -i "$OUT_IFACE" -o "$BRIDGE_HOST_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 
      echo "[Host bridge ready: ns veth0 in ${BRIDGE_NET}, host gw=172.20.0.1 on $OUT_IFACE]" >&2
 }
@@ -164,6 +166,7 @@ cleanup_host_bridge() {
         if [ -n "$OUT_IFACE" ]; then
             iptables -t nat -D POSTROUTING -s "$BRIDGE_NET" -o "$OUT_IFACE" -j MASQUERADE 2>/dev/null || true
             iptables -D FORWARD -i "$BRIDGE_HOST_IFACE" -o "$OUT_IFACE" -j ACCEPT 2>/dev/null || true
+            iptables -D FORWARD -i "$OUT_IFACE" -o "$BRIDGE_HOST_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
         fi
 
         # Remove host-side veth interface
@@ -250,6 +253,7 @@ dns_restore() {
 # Also sets LINK_IFACE from [Link] Interface field (if not already set)
 parse_link_address() {
     local conf="$1"
+    local _in_link _addr _iface _line _k _v _klower
     _in_link=0; _addr=""; _iface=""
 
     while IFS= read -r _line || [ -n "$_line" ]; do
@@ -282,7 +286,12 @@ derive_veth_ips() {
     # Extract network prefix (everything before /)
     local _net="${cidr%/*}"
     # Get last octet and increment for host, decrement for ns gateway
-    local _last=$(printf '%s' "$_net" | cut -d. -f4)
+    local _last
+    _last=$(printf '%s' "$_net" | cut -d. -f4)
+    if [ "$((_last + 2))" -gt 254 ]; then
+        echo "[Error] derive_veth_ips: last octet ${_last} too high (would exceed 254)" >&2
+        return 1
+    fi
     printf '%d %d' "$((_last + 1))" "$((_last + 2))"
 }
 
@@ -450,12 +459,12 @@ if [ "$NO_GC" != "1" ]; then
         # Does the namespace still exist on the system?
         if ip netns list | grep -qE "^${ns_file}( |$)"; then
 
-            # Is the owner process still alive?
-            if [ -n "$parent_pid" ] && kill -0 "$parent_pid" 2>/dev/null; then
-                # Double-check: namespace actually has WireGuard interface (fixes H5: PID recycling false positive)
-                # A recycled PID would match kill -0 but the old wg interfaces wouldn't exist in the new process's context
-                if ip netns exec "$ns_file" ls /proc/1/net/wireguard >/dev/null 2>&1 || \
-                   ip netns exec "$ns_file" ip link show type wireguard >/dev/null 2>&1; then
+            # Idle namespace: PARENT_PID is empty — no shell attached, but NS is valid
+            if [ -z "$parent_pid" ]; then
+                : # Intentionally idle (TUI-managed), leave it alone
+            elif kill -0 "$parent_pid" 2>/dev/null; then
+                # Owner alive — double-check WireGuard interface exists (guards against PID recycling)
+                if ip netns exec "$ns_file" ip link show type wireguard >/dev/null 2>&1; then
                     : # Active session with real WireGuard interface, leave it alone
                 else
                     ns_counter=$((ns_counter + 1))
@@ -555,7 +564,7 @@ if [ "$MODE" = "exec" ]; then
     WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
     
     # Ensure EXIT trap runs even though we don't exec shell
-    trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link' EXIT INT TERM
+    trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link; rm -rf "$WORKDIR"' EXIT INT TERM
     
     echo "[=== Exec mode: $NS_NAME ===]" >&2
     echo "[Config: ${CONF_PATH}]" >&2
@@ -577,7 +586,7 @@ if [ "$MODE" = "exec" ]; then
             elif [ -f /run/systemd/networkd/resolv.conf ]; then
                 cp /run/systemd/networkd/resolv.conf "${WORKDIR}/dns.bak"
             else
-                printf "# Managed by wireguard-shell\nnameserver 192.168.66.53\nnameserver 8.8.8.8\nnameserver 1.1.1.1\nsearch home\n" > "${WORKDIR}/dns.bak"
+                printf "# Managed by wireguard-shell\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n" > "${WORKDIR}/dns.bak"
             fi
         else
             cp /etc/resolv.conf "${WORKDIR}/dns.bak"
@@ -621,7 +630,7 @@ if [ "$MODE" = "exec" ]; then
     
     # Equipment link if requested
     if [ -n "$LINK_IFACE" ]; then
-        setup_veth_link || echo "[Warning] Equipment link failed, continuing]" >&2
+        setup_veth_link || echo "[Warning] Equipment link failed, continuing" >&2
     fi
     
     # Write tracker so GC knows about it (even for exec mode)
@@ -691,7 +700,7 @@ WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
 
 # EXIT trap only fires on failure (SETUP_DONE=0). On success the namespace persists.
 SETUP_DONE=0
-trap 'if [ "$SETUP_DONE" = "0" ]; then cleanup_tracker; cleanup_host_bridge; cleanup_veth_link; ip netns del "$NS_NAME" 2>/dev/null || true; fi' EXIT INT TERM
+trap 'if [ "$SETUP_DONE" = "0" ]; then cleanup_tracker; cleanup_host_bridge; cleanup_veth_link; ip netns del "$NS_NAME" 2>/dev/null || true; fi; rm -rf "$WORKDIR"' EXIT INT TERM
 
 echo "[=== Starting session: $NS_NAME ===]" >&2
 echo "[Config: ${CONF_PATH}]" >&2
@@ -744,7 +753,7 @@ if [ -f /etc/resolv.conf ]; then
             echo "[Auto-restored from /run/systemd/networkd/resolv.conf]" >&2
         else
             # Worst case: write minimal known-good DNS
-            printf "# Managed by wireguard-shell (auto-recovery)\nnameserver 192.168.66.53\nnameserver 8.8.8.8\nnameserver 1.1.1.1\nsearch home\n" > "${WORKDIR}/dns.bak"
+            printf "# Managed by wireguard-shell (auto-recovery)\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n" > "${WORKDIR}/dns.bak"
             echo "[Used fallback DNS config]" >&2
         fi
     else
@@ -805,7 +814,7 @@ restore_namespace_dns
 
 # 3. Equipment Link Setup (separate VETH pair — additional to bridge)
 if [ -n "$LINK_IFACE" ]; then
-    setup_veth_link || echo "[Warning] Equipment link setup failed, continuing without it]" >&2
+    setup_veth_link || echo "[Warning] Equipment link setup failed, continuing without it" >&2
 fi
 
 # Write tracker — PARENT_PID empty until first attach

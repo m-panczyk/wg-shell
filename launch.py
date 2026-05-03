@@ -462,7 +462,10 @@ def _action_new(stdscr) -> tuple[WgConfig | None, str]:
 
 def _action_edit(stdscr, cfg: WgConfig) -> tuple[WgConfig, str]:
     _open_vim(stdscr, cfg.path)
-    updated = _parse_config(cfg.path)
+    try:
+        updated = _parse_config(cfg.path)
+    except OSError:
+        return cfg, f"File not found: {cfg.rel_path}"
     return updated, f"Saved {updated.rel_path}"
 
 
@@ -476,6 +479,8 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 
     key = stdscr.getch()
     if key in (ord("y"), ord("Y")):
+        if cfg.path.parent == CONFIGS_DIR:
+            return "Cannot delete: config is not in a subdirectory."
         shutil.rmtree(cfg.path.parent)
         return f"Deleted {cfg.rel_path}"
     return ""
@@ -582,7 +587,7 @@ def tui(stdscr):
                 if selected < list_scroll:
                     list_scroll = selected
 
-        elif key in (curses.KEY_DOWN, 261, 57400, ord("j"), ord("J")):
+        elif key in (curses.KEY_DOWN, 258, 57400, ord("j"), ord("J")):
             if selected < n_items - 1:
                 selected += 1
                 detail_scroll = 0
