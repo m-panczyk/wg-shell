@@ -77,7 +77,11 @@ def validate_config(path: Path) -> str | None:
     }
     found: dict[str, dict[str, str]] = {}
     section: str | None = None
-    for line in path.read_text().splitlines():
+    try:
+        text = path.read_text()
+    except OSError as e:
+        return f"cannot read config: {e.strerror}"
+    for line in text.splitlines():
         line = line.strip()
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1]
@@ -91,6 +95,14 @@ def validate_config(path: Path) -> str | None:
         for key in keys:
             if not found[sec].get(key):
                 return f"config [{sec}] missing {key}"
+    return None
+
+
+def _check_sudo() -> str | None:
+    """Return error string if passwordless sudo is unavailable, else None."""
+    r = subprocess.run(["sudo", "-n", "true"], capture_output=True)
+    if r.returncode != 0:
+        return "passwordless sudo required — add a sudoers entry for wg-ns.sh"
     return None
 
 
@@ -658,14 +670,6 @@ def tui(stdscr):
         elif key == curses.KEY_RESIZE:
             h, _ = stdscr.getmaxyx()
             visible = max(1, h - 4)
-
-
-def _check_sudo() -> str | None:
-    """Return error string if passwordless sudo is unavailable, else None."""
-    r = subprocess.run(["sudo", "-n", "true"], capture_output=True)
-    if r.returncode != 0:
-        return "passwordless sudo required — add a sudoers entry for wg-ns.sh"
-    return None
 
 
 def main():

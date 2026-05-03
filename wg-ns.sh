@@ -12,8 +12,9 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # ── Dependency checks ─────────────────────────────────────────────────
-command -v wg-quick >/dev/null 2>&1 || { echo "[Error] wg-quick not found — install wireguard-tools" >&2; exit 1; }
-command -v ip      >/dev/null 2>&1 || { echo "[Error] ip not found — install iproute2" >&2; exit 1; }
+command -v wg-quick  >/dev/null 2>&1 || { echo "[Error] wg-quick not found — install wireguard-tools" >&2; exit 1; }
+command -v ip        >/dev/null 2>&1 || { echo "[Error] ip not found — install iproute2" >&2; exit 1; }
+command -v iptables  >/dev/null 2>&1 || { echo "[Error] iptables not found — install iptables" >&2; exit 1; }
 
 # ── Constants & State ────────────────────────────────────────────────
 TRACKER="${WG_SHELL_TRACKER:-/run/wg-shell}"

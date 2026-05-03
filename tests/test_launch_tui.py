@@ -171,23 +171,24 @@ class TestTUIDrawing(unittest.TestCase):
 class TestSudoPrecheck(unittest.TestCase):
 
     @patch("launch.subprocess.run")
-    def test_main_exits_when_sudo_unavailable(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=1)
-        with self.assertRaises(SystemExit):
-            with patch("sys.stderr"):
-                launch.main()
-
-    @patch("launch.subprocess.run")
-    def test_sudo_ok_returns_none(self, mock_run):
+    def test_returns_none_when_sudo_ok(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0)
         self.assertIsNone(launch._check_sudo())
 
     @patch("launch.subprocess.run")
-    def test_sudo_fail_returns_message(self, mock_run):
+    def test_returns_message_when_sudo_fails(self, mock_run):
         mock_run.return_value = MagicMock(returncode=1)
         result = launch._check_sudo()
         self.assertIsNotNone(result)
         self.assertIn("sudo", result.lower())
+
+    def test_main_exits_when_check_sudo_fails(self):
+        """main() must call sys.exit(1) when _check_sudo returns an error."""
+        with patch("launch._check_sudo", return_value="passwordless sudo required"):
+            with patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as ctx:
+                    launch.main()
+        self.assertEqual(ctx.exception.code, 1)
 
 
 class TestConfigValidation(unittest.TestCase):
@@ -231,6 +232,11 @@ class TestConfigValidation(unittest.TestCase):
             result = launch.validate_config(p)
             self.assertIsNotNone(result)
             self.assertIn("Endpoint", result)
+
+    def test_unreadable_file_returns_error(self):
+        result = launch.validate_config(Path("/nonexistent/path/wg.conf"))
+        self.assertIsNotNone(result)
+        self.assertIn("cannot read config", result)
 
 
 class TestLaunchSessionValidation(unittest.TestCase):
