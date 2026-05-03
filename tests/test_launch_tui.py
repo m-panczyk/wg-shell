@@ -21,6 +21,13 @@ def _mock_stdscr():
 class TestLaunchSessionNoPipes(unittest.TestCase):
     """Core: subprocess.run called WITHOUT stdout/stderr PIPE args."""
 
+    def setUp(self):
+        self._val_patcher = patch("launch.validate_config", return_value=None)
+        self._val_patcher.start()
+
+    def tearDown(self):
+        self._val_patcher.stop()
+
     @patch("launch.curses.endwin")
     @patch("launch.subprocess.run")
     def test_no_stdout_pipe(self, mock_run, _endwin):
@@ -159,6 +166,86 @@ class TestTUIDrawing(unittest.TestCase):
         is_stale = isinstance(selected_item, StaleSession) if selected_item else False
         self.assertIsNone(selected_item)
         self.assertFalse(is_stale)
+
+
+class TestSudoPrecheck(unittest.TestCase):
+
+    @patch("launch.subprocess.run")
+    def test_main_exits_when_sudo_unavailable(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=1)
+        with self.assertRaises(SystemExit):
+            with patch("sys.stderr"):
+                launch.main()
+
+    @patch("launch.subprocess.run")
+    def test_sudo_ok_returns_none(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0)
+        self.assertIsNone(launch._check_sudo())
+
+    @patch("launch.subprocess.run")
+    def test_sudo_fail_returns_message(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=1)
+        result = launch._check_sudo()
+        self.assertIsNotNone(result)
+        self.assertIn("sudo", result.lower())
+
+
+class TestConfigValidation(unittest.TestCase):
+
+    def _write(self, tmpdir, content):
+        p = Path(tmpdir) / "wg.conf"
+        p.write_text(content)
+        return p
+
+    def test_valid_config_returns_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, (
+                "[Interface]\nPrivateKey = abc\nAddress = 10.0.0.1/32\n\n"
+                "[Peer]\nPublicKey = xyz\nEndpoint = vpn.example.com:51820\nAllowedIPs = 0.0.0.0/0\n"
+            ))
+            self.assertIsNone(launch.validate_config(p))
+
+    def test_missing_peer_section(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, "[Interface]\nPrivateKey = abc\nAddress = 10.0.0.1/32\n")
+            result = launch.validate_config(p)
+            self.assertIsNotNone(result)
+            self.assertIn("Peer", result)
+
+    def test_empty_private_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, (
+                "[Interface]\nPrivateKey =\nAddress = 10.0.0.1/32\n\n"
+                "[Peer]\nPublicKey = xyz\nEndpoint = vpn.example.com:51820\n"
+            ))
+            result = launch.validate_config(p)
+            self.assertIsNotNone(result)
+            self.assertIn("PrivateKey", result)
+
+    def test_empty_endpoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, (
+                "[Interface]\nPrivateKey = abc\nAddress = 10.0.0.1/32\n\n"
+                "[Peer]\nPublicKey = xyz\nEndpoint =\n"
+            ))
+            result = launch.validate_config(p)
+            self.assertIsNotNone(result)
+            self.assertIn("Endpoint", result)
+
+
+class TestLaunchSessionValidation(unittest.TestCase):
+
+    def test_invalid_config_returns_error_not_subprocess(self):
+        """launch_session returns error string without calling subprocess when config is invalid."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bad.conf"
+            p.write_text("[Interface]\nPrivateKey = abc\nAddress = 10.0.0.1/32\n")
+            cfg = launch.WgConfig(path=p, label="bad", description="", ip="", access="")
+            with patch("launch.subprocess.run") as mock_run:
+                result = launch.launch_session(cfg, _mock_stdscr())
+            self.assertIsNotNone(result)
+            self.assertIn("Peer", result)
+            mock_run.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -69,6 +69,31 @@ class StaleSession:
     config_path: str | None = None
 
 
+def validate_config(path: Path) -> str | None:
+    """Return an error string if required WireGuard fields are missing, else None."""
+    required: dict[str, list[str]] = {
+        "Interface": ["PrivateKey", "Address"],
+        "Peer": ["PublicKey", "Endpoint"],
+    }
+    found: dict[str, dict[str, str]] = {}
+    section: str | None = None
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            found.setdefault(section, {})
+        elif "=" in line and section:
+            k, _, v = line.partition("=")
+            found[section][k.strip()] = v.strip()
+    for sec, keys in required.items():
+        if sec not in found:
+            return f"config missing [{sec}] section"
+        for key in keys:
+            if not found[sec].get(key):
+                return f"config [{sec}] missing {key}"
+    return None
+
+
 def _parse_config(path: Path) -> WgConfig:
     description = ip = link_iface = ""
     access_lines: list[str] = []
@@ -465,6 +490,9 @@ def _run_script(args: list[str], stdscr) -> str:
 
 def launch_session(cfg: WgConfig, stdscr) -> str:
     """Create namespace for cfg (or attach if already exists)."""
+    err = validate_config(cfg.path)
+    if err:
+        return err
     args = [str(cfg.path), "--no-gc"]
     if cfg.link_iface:
         args += ["--link", cfg.link_iface]
@@ -632,7 +660,19 @@ def tui(stdscr):
             visible = max(1, h - 4)
 
 
+def _check_sudo() -> str | None:
+    """Return error string if passwordless sudo is unavailable, else None."""
+    r = subprocess.run(["sudo", "-n", "true"], capture_output=True)
+    if r.returncode != 0:
+        return "passwordless sudo required — add a sudoers entry for wg-ns.sh"
+    return None
+
+
 def main():
+    err = _check_sudo()
+    if err:
+        print(f"Error: {err}", file=sys.stderr)
+        sys.exit(1)
     try:
         curses.wrapper(tui)
     except KeyboardInterrupt:

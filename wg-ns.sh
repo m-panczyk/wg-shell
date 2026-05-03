@@ -11,6 +11,10 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# ── Dependency checks ─────────────────────────────────────────────────
+command -v wg-quick >/dev/null 2>&1 || { echo "[Error] wg-quick not found — install wireguard-tools" >&2; exit 1; }
+command -v ip      >/dev/null 2>&1 || { echo "[Error] ip not found — install iproute2" >&2; exit 1; }
+
 # ── Constants & State ────────────────────────────────────────────────
 TRACKER="${WG_SHELL_TRACKER:-/run/wg-shell}"
 WORKDIR=""
@@ -588,8 +592,8 @@ if [ "$MODE" = "exec" ]; then
     bootstrap_namespace_dns
     
     # 1. Start WireGuard
-    if ! ip netns exec "$NS_NAME" wg-quick up "$CONF_PATH"; then
-        echo "[Error] Failed to start WireGuard." >&2; ip netns del "$NS_NAME" 2>/dev/null; exit 1
+    if ! ip netns exec "$NS_NAME" timeout 30 wg-quick up "$CONF_PATH"; then
+        echo "[Error] wg-quick up failed or timed out (endpoint unreachable?)" >&2; ip netns del "$NS_NAME" 2>/dev/null; exit 1
     fi
     echo "[WireGuard interface is up]" >&2
     
@@ -764,9 +768,8 @@ bootstrap_namespace_dns
 
 # 1. Bring up WireGuard inside the namespace
 echo "[Starting WireGuard with: ${CONF_PATH}]" >&2
-if ! ip netns exec "$NS_NAME" wg-quick up "$CONF_PATH"; then
-    echo "[Error] Failed to start WireGuard." >&2
-    echo "        Check your config file and ensure wg is installed." >&2
+if ! ip netns exec "$NS_NAME" timeout 30 wg-quick up "$CONF_PATH"; then
+    echo "[Error] wg-quick up failed or timed out (endpoint unreachable?)" >&2
     ip netns del "$NS_NAME" 2>/dev/null || true
     exit 1
 fi
