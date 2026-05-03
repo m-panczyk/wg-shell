@@ -479,7 +479,7 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 
     key = stdscr.getch()
     if key in (ord("y"), ord("Y")):
-        if cfg.path.parent == CONFIGS_DIR:
+        if cfg.path.parent.resolve() == CONFIGS_DIR.resolve():
             return "Cannot delete: config is not in a subdirectory."
         shutil.rmtree(cfg.path.parent)
         return f"Deleted {cfg.rel_path}"
