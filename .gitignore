@@ -1,4 +1,12 @@
-# Session tracking state (leaked sessions)
+# WireGuard configs (contain private keys — keep outside repo)
+configs/
+mkdir/
+
+# Package build (local only)
+PKGBUILD
+wg-shell.install
+
+# Session tracker
 .wg-tracker/
 
 # Python artifacts
@@ -8,9 +16,12 @@ __pycache__/
 .env
 .venv/
 
-# Secrets (WireGuard keys should NEVER be committed)
-configs/vpn/**/*.key
-config_secrets.*
+# Planning and conversation exports
+*.json
+PLAN.md
+REVIEW.md
+TESTENV_PLAN.md
+.hermes/
 
 # OS files
 .DS_Store
