@@ -76,8 +76,8 @@ def validate_config(path: Path) -> str | None:
     required_interface: list[str] = ["PrivateKey", "Address"]
     required_peer: list[str] = ["PublicKey", "Endpoint", "AllowedIPs"]
     iface_fields: dict[str, str] = {}
-    peer_fields: dict[str, str] = {}
-    peers_found = 0
+    all_peer_fields: list[dict[str, str]] = []
+    current_peer: dict[str, str] | None = None
     section: str | None = None
     try:
         text = path.read_text()
@@ -86,27 +86,31 @@ def validate_config(path: Path) -> str | None:
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("[") and line.endswith("]"):
+            if section == "Peer" and current_peer is not None:
+                all_peer_fields.append(current_peer)
             section = line[1:-1]
-            if section == "Peer":
-                peers_found += 1
-                peer_fields = {}
+            current_peer = {} if section == "Peer" else None
         elif "=" in line and section:
             k, _, v = line.partition("=")
             key, val = k.strip(), v.strip()
             if section == "Interface":
                 iface_fields[key] = val
-            elif section == "Peer":
-                peer_fields[key] = val
+            elif section == "Peer" and current_peer is not None:
+                current_peer[key] = val
+    if section == "Peer" and current_peer is not None:
+        all_peer_fields.append(current_peer)
     if not iface_fields:
         return "config missing [Interface] section"
     for key in required_interface:
         if not iface_fields.get(key):
             return f"config [Interface] missing {key}"
-    if peers_found == 0:
+    if not all_peer_fields:
         return "config missing [Peer] section"
-    for key in required_peer:
-        if not peer_fields.get(key):
-            return f"config [Peer] missing {key}"
+    for i, peer_fields in enumerate(all_peer_fields):
+        for key in required_peer:
+            if not peer_fields.get(key):
+                label = f"[Peer #{i + 1}]" if len(all_peer_fields) > 1 else "[Peer]"
+                return f"config {label} missing {key}"
     return None
 
 
@@ -169,8 +173,8 @@ def _live_ns() -> set[str]:
         return known
 
 
-def find_configs() -> list[WgConfig]:
-    """Return configs enriched with namespace state. Ghost tracker files are pruned."""
+def find_configs() -> tuple[list[WgConfig], set[str]]:
+    """Return (configs, live_ns_set). Ghost tracker files are pruned. live_ns_set shared with caller."""
     CONFIGS_DIR.mkdir(exist_ok=True)
     live = _live_ns()
 
@@ -214,13 +218,12 @@ def find_configs() -> list[WgConfig]:
                     pass
             configs.append(base)
 
-    return configs
+    return configs, live
 
 
-def find_orphaned_sessions(configs: list[WgConfig]) -> list[StaleSession]:
-    """Return namespaces that exist but don't match any config."""
+def find_orphaned_sessions(configs: list[WgConfig], live: set[str]) -> list[StaleSession]:
+    """Return namespaces that exist but don't match any config. Reuses live set from find_configs."""
     claimed = {c.ns_name for c in configs if c.ns_name}
-    live = _live_ns()
     return [StaleSession(ns_name=ns) for ns in sorted(live - claimed)]
 
 
@@ -232,6 +235,8 @@ def _detail_lines(cfg: WgConfig) -> list[str]:
     if lines:
         lines.append("")
     for section, pairs in cfg.raw_sections:
+        if section == "Link":
+            continue
         lines.append(f"[{section}]")
         for k, v in pairs:
             display_v = REDACTED if k.lower() in SENSITIVE_KEYS else v
@@ -246,8 +251,9 @@ def _detail_lines(cfg: WgConfig) -> list[str]:
 # ── Session Tracker / Recovery ────────────────────────────────────────
 
 def get_stale_sessions() -> list[StaleSession]:
-    # Legacy wrapper — use find_orphaned_sessions(find_configs()) instead
-    return find_orphaned_sessions(find_configs())
+    # Legacy wrapper — use find_orphaned_sessions(*find_configs()) instead
+    cfgs, live = find_configs()
+    return find_orphaned_sessions(cfgs, live)
 
 
 # ── Drawing ───────────────────────────────────────────────────────────
@@ -428,8 +434,9 @@ def _input_prompt(stdscr, prompt: str) -> str | None:
 # ── Vim helpers ───────────────────────────────────────────────────────
 
 def _open_vim(stdscr, path: Path):
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vim"
     curses.endwin()
-    subprocess.call(["vim", str(path)])
+    subprocess.call([editor, str(path)])
     stdscr.refresh()
     curses.doupdate()
 
@@ -466,7 +473,7 @@ def _action_edit(stdscr, cfg: WgConfig) -> tuple[WgConfig, str]:
         updated = _parse_config(cfg.path)
     except OSError:
         return cfg, f"File not found: {cfg.rel_path}"
-    return updated, f"Saved {updated.rel_path}"
+    return replace(updated, ns_name=cfg.ns_name, ns_attached=cfg.ns_attached), f"Saved {updated.rel_path}"
 
 
 def _action_delete(stdscr, cfg: WgConfig) -> str:
@@ -479,9 +486,11 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 
     key = stdscr.getch()
     if key in (ord("y"), ord("Y")):
-        if cfg.path.parent.resolve() == CONFIGS_DIR.resolve():
-            return "Cannot delete: config is not in a subdirectory."
-        shutil.rmtree(cfg.path.parent)
+        target = cfg.path.parent.resolve()
+        configs_root = CONFIGS_DIR.resolve()
+        if target == configs_root or target.parent != configs_root:
+            return "Cannot delete: config must be exactly one level under configs dir."
+        shutil.rmtree(target)
         return f"Deleted {cfg.rel_path}"
     return ""
 
@@ -565,8 +574,8 @@ def tui(stdscr):
     status = ""
 
     def refresh_items():
-        cfgs = find_configs()
-        orphaned = find_orphaned_sessions(cfgs)
+        cfgs, live = find_configs()
+        orphaned = find_orphaned_sessions(cfgs, live)
         return cfgs, orphaned, cfgs + orphaned + [None]
 
     configs, orphaned, current_items = refresh_items()
@@ -605,7 +614,9 @@ def tui(stdscr):
 
             if item is None:
                 curses.endwin()
-                for _sh in ["fish", "bash", "sh"]:
+                _preferred = os.environ.get("SHELL", "")
+                _shells = ([_preferred] if _preferred else []) + ["fish", "bash", "sh"]
+                for _sh in _shells:
                     try:
                         subprocess.run([_sh])
                         break

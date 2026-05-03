@@ -80,33 +80,37 @@ setup_host_bridge() {
         return 0
     fi
 
-    # Generate unique, ≤13-char interface name (Linux max is 15)
+    # Generate unique, ≤13-char interface names (Linux max is 15).
+    # Both sides get unique names so concurrent sessions never collide on the host netns.
     BRIDGE_HOST_IFACE=$(short_name "vbg" "$NS_NAME")
-    
-    # Aggressively clean any leftover veth from previous failed runs
+    local _ns_peer
+    _ns_peer=$(short_name "vbp" "$NS_NAME")   # unique host-side peer name before ns move
+
+    # Clean any leftover veth from previous failed runs
     ip link del "$BRIDGE_HOST_IFACE" 2>/dev/null || true
-    
+    ip link del "$_ns_peer" 2>/dev/null || true
+
     echo "[Setting up host bridge: veth pair $BRIDGE_HOST_IFACE ↔ ns veth0]" >&2
     echo "[Outbound interface: $OUT_IFACE (default gateway)]" >&2
 
-    # 1. Create the veth pair
-    if ! ip link add "$BRIDGE_HOST_IFACE" type veth peer name "veth0"; then
-        # Try removing stale ns-side veth0 too, then retry
-        ip -n "$NS_NAME" link del veth0 2>/dev/null || true
-        if ! ip link add "$BRIDGE_HOST_IFACE" type veth peer name "veth0"; then
-            echo "[Error] Failed to create veth bridge pair." >&2
-            return 1
-        fi
+    # 1. Create the veth pair with unique names on both sides to avoid host-netns collision
+    #    when two sessions start concurrently. The ns-side is renamed to veth0 after the move.
+    if ! ip link add "$BRIDGE_HOST_IFACE" type veth peer name "$_ns_peer"; then
+        echo "[Error] Failed to create veth bridge pair." >&2
+        return 1
     fi
-    echo "  [veth created: $BRIDGE_HOST_IFACE@if? ↔ veth0@if?]" >&2
+    echo "  [veth created: $BRIDGE_HOST_IFACE@if? ↔ $_ns_peer@if?]" >&2
 
     # 2. Move namespace-side end into the network namespace
-    if ! ip link set "veth0" netns "$NS_NAME"; then
+    if ! ip link set "$_ns_peer" netns "$NS_NAME"; then
         echo "[Error] Failed to move veth into namespace." >&2
         ip link del "$BRIDGE_HOST_IFACE" 2>/dev/null || true
         return 1
     fi
     echo "  [veth moved into namespace $NS_NAME]" >&2
+
+    # Rename to the conventional veth0 inside the namespace
+    ip -n "$NS_NAME" link set "$_ns_peer" name veth0 2>/dev/null || true
 
     # 3. Configure NAMESPACE side: bring veth0 UP with IP
     # This is CRITICAL — without it, the interface stays DOWN and no
@@ -196,7 +200,7 @@ cleanup_veth_link() {
     LINK_VETH_HOST=""
 }
 
-# ── DNS bootstrap for namespace ──────────────────────────────────────
+# ── DNS helpers ──────────────────────────────────────────────────────
 # wg-quick writes its own DNS (10.254.254.x) to /etc/resolv.conf inside
 # the namespace. Those IPs are only reachable THROUGH WireGuard, but we
 # need DNS working *before* WireGuard is up (for peer resolution).
@@ -204,6 +208,32 @@ cleanup_veth_link() {
 # CRITICAL: On systemd-resolved systems, /etc/resolv.conf in the namespace
 # may be a symlink to host's file. We must backup HOST resolv.conf BEFORE
 # any bootstrap operation that might write through the symlink.
+
+# Save a working copy of host DNS to ${WORKDIR}/dns.bak.
+# Detects when resolv.conf contains only public fallback IPs (corrupted by
+# a previous bootstrap run) and recovers from systemd-resolved sources.
+backup_host_dns() {
+    [ -f /etc/resolv.conf ] || return 0
+
+    _resolvereal_dns=$(grep -c 'nameserver' /etc/resolv.conf 2>/dev/null || echo "0")
+    if [ "$_resolvereal_dns" -le 2 ] && \
+       ! grep -q 'search \|domain \|systemd-resolved\|resolvectl\|127\.0\.0\.53\|192\.168' /etc/resolv.conf 2>/dev/null; then
+        echo "[WARN] /etc/resolv.conf appears corrupted by previous bootstrap — attempting auto-restore" >&2
+        if [ -f /run/systemd/resolve/resolv.conf ]; then
+            cp /run/systemd/resolve/resolv.conf "${WORKDIR}/dns.bak"
+            echo "[Auto-restored from /run/systemd/resolve/resolv.conf]" >&2
+        elif [ -f /run/systemd/networkd/resolv.conf ]; then
+            cp /run/systemd/networkd/resolv.conf "${WORKDIR}/dns.bak"
+            echo "[Auto-restored from /run/systemd/networkd/resolv.conf]" >&2
+        else
+            printf "# Managed by wireguard-shell (auto-recovery)\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n" > "${WORKDIR}/dns.bak"
+            echo "[Used fallback DNS config]" >&2
+        fi
+    else
+        cp /etc/resolv.conf "${WORKDIR}/dns.bak"
+        echo "[Host DNS backup saved]" >&2
+    fi
+}
 
 bootstrap_namespace_dns() {
     # Write bootstrap DNS to a file in WORKDIR, then copy into namespace
@@ -578,21 +608,8 @@ if [ "$MODE" = "exec" ]; then
     fi
     
     # 0b. Backup HOST /etc/resolv.conf
-    if [ -f /etc/resolv.conf ]; then
-        _resolvereal_dns=$(grep -c 'nameserver' /etc/resolv.conf 2>/dev/null || echo "0")
-        if [ "$_resolvereal_dns" -le 2 ] && ! grep -q 'search \|domain \|systemd-resolved\|resolvectl\|127\.0\.0\.53\|192\.168' /etc/resolv.conf 2>/dev/null; then
-            if [ -f /run/systemd/resolve/resolv.conf ]; then
-                cp /run/systemd/resolve/resolv.conf "${WORKDIR}/dns.bak"
-            elif [ -f /run/systemd/networkd/resolv.conf ]; then
-                cp /run/systemd/networkd/resolv.conf "${WORKDIR}/dns.bak"
-            else
-                printf "# Managed by wireguard-shell\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n" > "${WORKDIR}/dns.bak"
-            fi
-        else
-            cp /etc/resolv.conf "${WORKDIR}/dns.bak"
-        fi
-    fi
-    
+    backup_host_dns
+
      # 0c. Host bridge — first ensure ns veth0 is clean (fixes stale interfaces)
     ip -n "$NS_NAME" link del veth0 2>/dev/null || true
     
@@ -736,31 +753,9 @@ if ! ip netns list | grep -qE "^${NS_NAME}( |$)"; then
 fi
 echo "[Namespace created successfully]" >&2
 
-# 0b. Backup HOST /etc/resolv.conf BEFORE any namespace operations
+# 0b. Backup HOST /etc/resolv.conf BEFORE any namespace operations.
 #     On systemd-resolved, resolv.conf in ns may symlink to host → bootstrap would corrupt it.
-#     We save the ORIGINAL before anything writes to namespace.
-if [ -f /etc/resolv.conf ]; then
-    # Detect if resolv.conf has been corrupted by previous bootstrap runs
-    # (contains only 8.8.8.8 and 1.1.1.1 with no search domains or additional servers)
-    _resolvereal_dns=$(grep -c 'nameserver' /etc/resolv.conf 2>/dev/null || echo "0")
-    if [ "$_resolvereal_dns" -le 2 ] && ! grep -q 'search \|domain \|systemd-resolved\|resolvectl\|127\.0\.0\.53\|192\.168' /etc/resolv.conf 2>/dev/null; then
-        echo "[WARN] /etc/resolv.conf appears corrupted by previous bootstrap — attempting auto-restore" >&2
-        if [ -f /run/systemd/resolve/resolv.conf ]; then
-            cp /run/systemd/resolve/resolv.conf "${WORKDIR}/dns.bak"
-            echo "[Auto-restored from /run/systemd/resolve/resolv.conf]" >&2
-        elif [ -f /run/systemd/networkd/resolv.conf ]; then
-            cp /run/systemd/networkd/resolv.conf "${WORKDIR}/dns.bak"
-            echo "[Auto-restored from /run/systemd/networkd/resolv.conf]" >&2
-        else
-            # Worst case: write minimal known-good DNS
-            printf "# Managed by wireguard-shell (auto-recovery)\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n" > "${WORKDIR}/dns.bak"
-            echo "[Used fallback DNS config]" >&2
-        fi
-    else
-        cp /etc/resolv.conf "${WORKDIR}/dns.bak"
-        echo "[Host DNS backup saved]" >&2
-    fi
-fi
+backup_host_dns
 
 # 0c. Setup host bridge (veth pair → wlan0) — NEEDED BEFORE wg-quick
 #     Without this, packets to the WG endpoint have nowhere to go.

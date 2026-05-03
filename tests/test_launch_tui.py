@@ -239,5 +239,121 @@ class TestLaunchSessionValidation(unittest.TestCase):
             mock_run.assert_not_called()
 
 
+class TestValidateConfigMultiPeer(unittest.TestCase):
+    """validate_config must check ALL peers, not just the last one."""
+
+    def _write(self, tmpdir, content):
+        p = Path(tmpdir) / "wg.conf"
+        p.write_text(content)
+        return p
+
+    def test_two_valid_peers_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, (
+                "[Interface]\nPrivateKey = abc\nAddress = 10.0.0.1/32\n\n"
+                "[Peer]\nPublicKey = xyz\nEndpoint = a.com:51820\nAllowedIPs = 10.0.0.0/24\n\n"
+                "[Peer]\nPublicKey = xyz2\nEndpoint = b.com:51820\nAllowedIPs = 10.1.0.0/24\n"
+            ))
+            self.assertIsNone(launch.validate_config(p))
+
+    def test_first_peer_missing_field_fails(self):
+        """First peer lacks Endpoint — should fail even though second peer is valid."""
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, (
+                "[Interface]\nPrivateKey = abc\nAddress = 10.0.0.1/32\n\n"
+                "[Peer]\nPublicKey = xyz\nAllowedIPs = 10.0.0.0/24\n\n"
+                "[Peer]\nPublicKey = xyz2\nEndpoint = b.com:51820\nAllowedIPs = 10.1.0.0/24\n"
+            ))
+            result = launch.validate_config(p)
+            self.assertIsNotNone(result)
+            self.assertIn("Endpoint", result)
+            self.assertIn("#1", result)
+
+
+class TestFindOrphanedSessionsNoDoubleCall(unittest.TestCase):
+    """find_orphaned_sessions reuses live set — no second _live_ns() call."""
+
+    def test_signature_accepts_live_set(self):
+        live = {"ns-abc123"}
+        cfgs = [launch.WgConfig(path=Path("/tmp/x.conf"), label="x", description="", ip="", access="", ns_name="ns-abc123")]
+        result = launch.find_orphaned_sessions(cfgs, live)
+        self.assertEqual(result, [])
+
+    def test_detects_unclaimed_namespace(self):
+        live = {"ns-abc123", "ns-orphan"}
+        cfgs = [launch.WgConfig(path=Path("/tmp/x.conf"), label="x", description="", ip="", access="", ns_name="ns-abc123")]
+        result = launch.find_orphaned_sessions(cfgs, live)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].ns_name, "ns-orphan")
+
+
+class TestActionEditPreservesNsState(unittest.TestCase):
+    """After editing, ns_name/ns_attached must be preserved in the returned config."""
+
+    @patch("launch.curses.doupdate")
+    @patch("launch.curses.endwin")
+    @patch("launch.subprocess.call")
+    def test_preserves_ns_name(self, _call, _endwin, _doupdate):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "wg.conf"
+            p.write_text("# desc\n[Interface]\nPrivateKey = k\nAddress = 10.0.0.1/32\n\n[Peer]\nPublicKey = p\nEndpoint = e:51820\nAllowedIPs = 0.0.0.0/0\n")
+            cfg = launch.WgConfig(path=p, label="x", description="desc", ip="", access="", ns_name="x-abc123", ns_attached=True)
+            with patch.object(launch.WgConfig, "rel_path", new_callable=lambda: property(lambda s: "x/x.conf")):
+                updated, _ = launch._action_edit(_mock_stdscr(), cfg)
+            self.assertEqual(updated.ns_name, "x-abc123")
+            self.assertTrue(updated.ns_attached)
+
+
+class TestEditorRespectEnv(unittest.TestCase):
+    """_open_vim must use $VISUAL, $EDITOR, then fall back to vim."""
+
+    @patch("launch.curses.doupdate")
+    @patch("launch.curses.endwin")
+    @patch("launch.subprocess.call")
+    def test_uses_visual(self, mock_call, _endwin, _doupdate):
+        with patch.dict("os.environ", {"VISUAL": "nano", "EDITOR": "emacs"}):
+            launch._open_vim(_mock_stdscr(), Path("/tmp/x.conf"))
+        self.assertEqual(mock_call.call_args[0][0][0], "nano")
+
+    @patch("launch.curses.doupdate")
+    @patch("launch.curses.endwin")
+    @patch("launch.subprocess.call")
+    def test_falls_back_to_editor(self, mock_call, _endwin, _doupdate):
+        env = {k: v for k, v in __import__("os").environ.items() if k != "VISUAL"}
+        env["EDITOR"] = "emacs"
+        with patch.dict("os.environ", env, clear=True):
+            launch._open_vim(_mock_stdscr(), Path("/tmp/x.conf"))
+        self.assertEqual(mock_call.call_args[0][0][0], "emacs")
+
+    @patch("launch.curses.doupdate")
+    @patch("launch.curses.endwin")
+    @patch("launch.subprocess.call")
+    def test_falls_back_to_vim(self, mock_call, _endwin, _doupdate):
+        env = {k: v for k, v in __import__("os").environ.items() if k not in ("VISUAL", "EDITOR")}
+        with patch.dict("os.environ", env, clear=True):
+            launch._open_vim(_mock_stdscr(), Path("/tmp/x.conf"))
+        self.assertEqual(mock_call.call_args[0][0][0], "vim")
+
+
+class TestDetailLinesNoLinkSection(unittest.TestCase):
+    """[Link] section must not appear in detail panel — only the Equipment Link line."""
+
+    def test_link_section_filtered(self):
+        cfg = launch.WgConfig(
+            path=Path("/tmp/x/x.conf"), label="x", description="desc", ip="", access="",
+            link_iface="eth1",
+            raw_sections=[
+                ("Interface", [("PrivateKey", "secret"), ("Address", "10.0.0.1/32")]),
+                ("Peer", [("PublicKey", "pub"), ("Endpoint", "e:51820"), ("AllowedIPs", "0.0.0.0/0")]),
+                ("Link", [("Interface", "eth1")]),
+            ],
+        )
+        with patch.object(type(cfg), "rel_path", new_callable=lambda: property(lambda s: "x/x.conf")):
+            lines = launch._detail_lines(cfg)
+        sections = [l for l in lines if l.startswith("[")]
+        self.assertNotIn("[Link]", sections)
+        self.assertTrue(any("Equipment Link" in l for l in lines))
+
+
 if __name__ == "__main__":
     unittest.main()
