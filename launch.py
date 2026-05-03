@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
@@ -21,6 +21,8 @@ def config_ns_name(path: Path) -> str:
     """Deterministic namespace name: stem + 6-char hash of full path."""
     h = hashlib.md5(str(path).encode()).hexdigest()[:6]
     return f"{path.stem}-{h}"
+
+
 REDACTED = "*** redacted ***"
 SENSITIVE_KEYS = {"privatekey", "presharedkey"}
 
@@ -190,7 +192,6 @@ def find_configs() -> list[WgConfig]:
                     attached = True
                 except (OSError, ValueError):
                     pass
-            from dataclasses import replace
             configs.append(replace(base, ns_name=ns, ns_attached=attached))
         else:
             # Prune ghost tracker (tracker exists but namespace gone or conf mismatch)
@@ -302,7 +303,7 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
     detail = []
     if selected < len(items):
         item = items[selected]
-        is_stale = isinstance(item, StaleSession)  # Issue #12 fix: typed discriminator
+        is_stale = isinstance(item, StaleSession)
         if item is None:
             detail = [
                 "No VPN selected.",
@@ -471,7 +472,7 @@ def _action_delete(stdscr, cfg: WgConfig) -> str:
 # ── Namespace helpers ─────────────────────────────────────────────────
 
 def _refresh_tui(stdscr) -> None:
-    """Przywróć TUI po wyjściu z sesji — bezpieczny reset curses po subprocess."""
+    """Restore TUI after subprocess — safe curses reset after returning from shell."""
     try:
         curses.endwin()          # exit full-screen, restore tty settings
     except curses.error:
@@ -489,7 +490,7 @@ def _run_script(args: list[str], stdscr) -> str:
     ns_script = SCRIPT_DIR / "wg-ns.sh"
     try:
         curses.endwin()
-        proc = subprocess.run(["sudo", f"WG_SHELL_TRACKER={TRACKER_DIR}", str(ns_script)] + args)
+        proc = subprocess.run(["sudo", f"WG_SHELL_TRACKER={TRACKER_DIR}", str(ns_script)] + args, timeout=600)
     except FileNotFoundError:
         return "sudo or wg-ns.sh not found"
     except PermissionError:
@@ -616,8 +617,7 @@ def tui(stdscr):
         elif key == ord("e"):
             if selected < len(configs):
                 updated, status = _action_edit(stdscr, configs[selected])
-                from dataclasses import replace as dc_replace
-                configs[selected] = dc_replace(updated)
+                configs[selected] = replace(updated)
                 current_items = configs + orphaned + [None]
             else:
                 status = "Select a config to edit."

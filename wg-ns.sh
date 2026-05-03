@@ -447,7 +447,7 @@ if [ "$NO_GC" != "1" ]; then
                 # Double-check: namespace actually has WireGuard interface (fixes H5: PID recycling false positive)
                 # A recycled PID would match kill -0 but the old wg interfaces wouldn't exist in the new process's context
                 if ip netns exec "$ns_file" ls /proc/1/net/wireguard >/dev/null 2>&1 || \
-                   ip netns exec "$ns_file" link show wg-type >/dev/null 2>&1; then
+                   ip netns exec "$ns_file" ip link show type wireguard >/dev/null 2>&1; then
                     : # Active session with real WireGuard interface, leave it alone
                 else
                     ns_counter=$((ns_counter + 1))
@@ -482,19 +482,19 @@ EOF3
             echo "[Found stale/leaked sessions:]" >&2
             printf "\n%s\n" "$stale_ns_list" >&2
             printf "\nRestore or delete them? [R/d/N] " >&2
-            read RESPONSE
+            read -r RESPONSE
 
             case "${RESPONSE%% *}" in
-                R|re|R)
+                R|r)
                     # Interactive restore — let user pick which session to recover
                     echo "[Available stale sessions:]" >&2
                     printf "%s\n" "$stale_ns_list" >&2
 
                     while true; do
                         printf "Select (number, 'a' for all, 'q' to quit): " >&2
-                        read CHOICE
+                        read -r CHOICE
                         case "$CHOICE" in
-                            q|Q) echo "[Cancelled]"; exit 1 ;;
+                            q|Q) echo "[Cancelled]"; exit 0 ;;
                             a|A)
                                 # Recover all sessions sequentially
                                 while IFS= read -r ns_entry; do
@@ -535,7 +535,7 @@ $stale_ns_list
 EOF3
                     exit 0
                     ;;
-                *) echo "[Skipping cleanup]"; exit 1 ;;
+                *) echo "[Skipping cleanup]"; exit 0 ;;
             esac
         fi
     fi
@@ -563,7 +563,7 @@ if [ "$MODE" = "exec" ]; then
     # 0b. Backup HOST /etc/resolv.conf
     if [ -f /etc/resolv.conf ]; then
         _resolvereal_dns=$(grep -c 'nameserver' /etc/resolv.conf 2>/dev/null || echo "0")
-        if [ "$_resolvereal_dns" -le 2 ] && ! grep -q 'search \\\|domain \\\|systemd-resolved\|resolvectl\|127\.0\.0\.53\|192\.168' /etc/resolv.conf 2>/dev/null; then
+        if [ "$_resolvereal_dns" -le 2 ] && ! grep -q 'search \|domain \|systemd-resolved\|resolvectl\|127\.0\.0\.53\|192\.168' /etc/resolv.conf 2>/dev/null; then
             if [ -f /run/systemd/resolve/resolv.conf ]; then
                 cp /run/systemd/resolve/resolv.conf "${WORKDIR}/dns.bak"
             elif [ -f /run/systemd/networkd/resolv.conf ]; then
