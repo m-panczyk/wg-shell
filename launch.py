@@ -73,11 +73,11 @@ class StaleSession:
 
 def validate_config(path: Path) -> str | None:
     """Return an error string if required WireGuard fields are missing, else None."""
-    required: dict[str, list[str]] = {
-        "Interface": ["PrivateKey", "Address"],
-        "Peer": ["PublicKey", "Endpoint"],
-    }
-    found: dict[str, dict[str, str]] = {}
+    required_interface: list[str] = ["PrivateKey", "Address"]
+    required_peer: list[str] = ["PublicKey", "Endpoint", "AllowedIPs"]
+    iface_fields: dict[str, str] = {}
+    peer_fields: dict[str, str] = {}
+    peers_found = 0
     section: str | None = None
     try:
         text = path.read_text()
@@ -87,16 +87,26 @@ def validate_config(path: Path) -> str | None:
         line = line.strip()
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1]
-            found.setdefault(section, {})
+            if section == "Peer":
+                peers_found += 1
+                peer_fields = {}
         elif "=" in line and section:
             k, _, v = line.partition("=")
-            found[section][k.strip()] = v.strip()
-    for sec, keys in required.items():
-        if sec not in found:
-            return f"config missing [{sec}] section"
-        for key in keys:
-            if not found[sec].get(key):
-                return f"config [{sec}] missing {key}"
+            key, val = k.strip(), v.strip()
+            if section == "Interface":
+                iface_fields[key] = val
+            elif section == "Peer":
+                peer_fields[key] = val
+    if not iface_fields:
+        return "config missing [Interface] section"
+    for key in required_interface:
+        if not iface_fields.get(key):
+            return f"config [Interface] missing {key}"
+    if peers_found == 0:
+        return "config missing [Peer] section"
+    for key in required_peer:
+        if not peer_fields.get(key):
+            return f"config [Peer] missing {key}"
     return None
 
 
@@ -490,11 +500,13 @@ def _run_script(args: list[str], stdscr) -> str:
     ns_script = SCRIPT_DIR / "wg-ns.sh"
     try:
         curses.endwin()
-        proc = subprocess.run(["sudo", f"WG_SHELL_TRACKER={TRACKER_DIR}", str(ns_script)] + args, timeout=600)
+        proc = subprocess.run(["sudo", f"WG_SHELL_TRACKER={TRACKER_DIR}", str(ns_script)] + args)
     except FileNotFoundError:
         return "sudo or wg-ns.sh not found"
     except PermissionError:
         return "Permission denied"
+    except subprocess.TimeoutExpired:
+        return "wg-ns.sh timed out"
     except Exception as exc:
         return str(exc)
     _refresh_tui(stdscr)
