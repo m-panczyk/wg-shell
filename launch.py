@@ -110,26 +110,6 @@ def validate_config(path: Path) -> str | None:
     return None
 
 
-def _escalator() -> list[str]:
-    """Return [escalator] prefix (sudo/doas) or [] if already root."""
-    if os.getuid() == 0:
-        return []
-    for cmd in ("sudo", "doas"):
-        if shutil.which(cmd):
-            return [cmd]
-    return []
-
-
-def _check_escalator() -> str | None:
-    """Return error string if no privilege escalator is available, else None."""
-    if os.getuid() == 0:
-        return None
-    for cmd in ("sudo", "doas"):
-        if shutil.which(cmd):
-            return None
-    return "root access required — install sudo or doas, or run as root"
-
-
 def _parse_config(path: Path) -> WgConfig:
     description = ip = link_iface = ""
     access_lines: list[str] = []
@@ -175,8 +155,18 @@ def _parse_config(path: Path) -> WgConfig:
 
 
 def _live_ns() -> set[str]:
-    r = subprocess.run([*_escalator(), "ip", "netns", "list"], capture_output=True, text=True)
-    return {line.split("(")[0].strip() for line in r.stdout.splitlines() if line.strip()}
+    netns = Path("/run/netns")
+    try:
+        return {p.name for p in netns.iterdir()}
+    except PermissionError:
+        # Non-root: /run/netns is not listable, but x-bit allows stat on known names.
+        # Fall back to tracker-tracked namespaces only.
+        known: set[str] = set()
+        if TRACKER_DIR.exists():
+            for entry in TRACKER_DIR.iterdir():
+                if (netns / entry.name).exists():
+                    known.add(entry.name)
+        return known
 
 
 def find_configs() -> list[WgConfig]:
@@ -699,10 +689,6 @@ def tui(stdscr):
 
 
 def main():
-    err = _check_escalator()
-    if err:
-        print(f"Error: {err}", file=sys.stderr)
-        sys.exit(1)
     try:
         curses.wrapper(tui)
     except KeyboardInterrupt:

@@ -168,36 +168,12 @@ class TestTUIDrawing(unittest.TestCase):
         self.assertFalse(is_stale)
 
 
-class TestEscalatorPrecheck(unittest.TestCase):
+class TestMainStartsWithoutRoot(unittest.TestCase):
 
-    @patch("launch.os.getuid", return_value=0)
-    def test_returns_none_when_root(self, _mock_uid):
-        self.assertIsNone(launch._check_escalator())
-
-    @patch("launch.shutil.which", side_effect=lambda cmd: "/usr/bin/sudo" if cmd == "sudo" else None)
-    @patch("launch.os.getuid", return_value=1000)
-    def test_returns_none_when_sudo_available(self, _mock_uid, _mock_which):
-        self.assertIsNone(launch._check_escalator())
-
-    @patch("launch.shutil.which", side_effect=lambda cmd: "/usr/bin/doas" if cmd == "doas" else None)
-    @patch("launch.os.getuid", return_value=1000)
-    def test_returns_none_when_doas_available(self, _mock_uid, _mock_which):
-        self.assertIsNone(launch._check_escalator())
-
-    @patch("launch.shutil.which", return_value=None)
-    @patch("launch.os.getuid", return_value=1000)
-    def test_returns_message_when_no_escalator(self, _mock_uid, _mock_which):
-        result = launch._check_escalator()
-        self.assertIsNotNone(result)
-        self.assertIn("root", result.lower())
-
-    def test_main_exits_when_check_escalator_fails(self):
-        """main() must call sys.exit(1) when _check_escalator returns an error."""
-        with patch("launch._check_escalator", return_value="root access required"):
-            with patch("sys.stderr"):
-                with self.assertRaises(SystemExit) as ctx:
-                    launch.main()
-        self.assertEqual(ctx.exception.code, 1)
+    def test_main_runs_without_root(self):
+        """main() must not check for root/escalator at startup."""
+        with patch("launch.curses.wrapper"):
+            launch.main()  # should not raise or exit
 
 
 class TestConfigValidation(unittest.TestCase):
