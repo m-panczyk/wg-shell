@@ -168,23 +168,32 @@ class TestTUIDrawing(unittest.TestCase):
         self.assertFalse(is_stale)
 
 
-class TestSudoPrecheck(unittest.TestCase):
+class TestEscalatorPrecheck(unittest.TestCase):
 
-    @patch("launch.subprocess.run")
-    def test_returns_none_when_sudo_ok(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0)
-        self.assertIsNone(launch._check_sudo())
+    @patch("launch.os.getuid", return_value=0)
+    def test_returns_none_when_root(self, _mock_uid):
+        self.assertIsNone(launch._check_escalator())
 
-    @patch("launch.subprocess.run")
-    def test_returns_message_when_sudo_fails(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=1)
-        result = launch._check_sudo()
+    @patch("launch.shutil.which", side_effect=lambda cmd: "/usr/bin/sudo" if cmd == "sudo" else None)
+    @patch("launch.os.getuid", return_value=1000)
+    def test_returns_none_when_sudo_available(self, _mock_uid, _mock_which):
+        self.assertIsNone(launch._check_escalator())
+
+    @patch("launch.shutil.which", side_effect=lambda cmd: "/usr/bin/doas" if cmd == "doas" else None)
+    @patch("launch.os.getuid", return_value=1000)
+    def test_returns_none_when_doas_available(self, _mock_uid, _mock_which):
+        self.assertIsNone(launch._check_escalator())
+
+    @patch("launch.shutil.which", return_value=None)
+    @patch("launch.os.getuid", return_value=1000)
+    def test_returns_message_when_no_escalator(self, _mock_uid, _mock_which):
+        result = launch._check_escalator()
         self.assertIsNotNone(result)
-        self.assertIn("sudo", result.lower())
+        self.assertIn("root", result.lower())
 
-    def test_main_exits_when_check_sudo_fails(self):
-        """main() must call sys.exit(1) when _check_sudo returns an error."""
-        with patch("launch._check_sudo", return_value="passwordless sudo required"):
+    def test_main_exits_when_check_escalator_fails(self):
+        """main() must call sys.exit(1) when _check_escalator returns an error."""
+        with patch("launch._check_escalator", return_value="root access required"):
             with patch("sys.stderr"):
                 with self.assertRaises(SystemExit) as ctx:
                     launch.main()

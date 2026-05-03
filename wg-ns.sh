@@ -5,10 +5,18 @@
 
 set -eu
 
-# ── Root check ───────────────────────────────────────────────────────
+# ── Privilege escalation ─────────────────────────────────────────────
+# Re-exec as root via the first available escalator, preserving key env vars.
 if [ "$(id -u)" -ne 0 ]; then
-    echo "[Error] wg-ns.sh must be run as root (use sudo)." >&2
-    exit 1
+    _orig_user="$(id -un)"
+    if command -v sudo >/dev/null 2>&1; then
+        exec sudo env ORIGINAL_USER="$_orig_user" WG_SHELL_TRACKER="${WG_SHELL_TRACKER:-}" "$0" "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        exec doas env ORIGINAL_USER="$_orig_user" WG_SHELL_TRACKER="${WG_SHELL_TRACKER:-}" "$0" "$@"
+    else
+        echo "[Error] Root access required — install sudo or doas, or run as root." >&2
+        exit 1
+    fi
 fi
 
 # ── Dependency checks ─────────────────────────────────────────────────
@@ -24,7 +32,7 @@ PARENT_PID="$$"
 CONF_PATH=""
 LINK_IFACE=""
 MODE="launch"
-ORIGINAL_USER="${ORIGINAL_USER:-${SUDO_USER:-root}}"
+ORIGINAL_USER="${ORIGINAL_USER:-${SUDO_USER:-${DOAS_USER:-root}}}"
 
 # ── Bridge state (namespace → host internet) ─────────────────────────
 # A veth pair connects the namespace to the host's outbound interface.

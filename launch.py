@@ -110,12 +110,24 @@ def validate_config(path: Path) -> str | None:
     return None
 
 
-def _check_sudo() -> str | None:
-    """Return error string if passwordless sudo is unavailable, else None."""
-    r = subprocess.run(["sudo", "-n", "true"], capture_output=True)
-    if r.returncode != 0:
-        return "passwordless sudo required — add a sudoers entry for wg-ns.sh"
-    return None
+def _escalator() -> list[str]:
+    """Return [escalator] prefix (sudo/doas) or [] if already root."""
+    if os.getuid() == 0:
+        return []
+    for cmd in ("sudo", "doas"):
+        if shutil.which(cmd):
+            return [cmd]
+    return []
+
+
+def _check_escalator() -> str | None:
+    """Return error string if no privilege escalator is available, else None."""
+    if os.getuid() == 0:
+        return None
+    for cmd in ("sudo", "doas"):
+        if shutil.which(cmd):
+            return None
+    return "root access required — install sudo or doas, or run as root"
 
 
 def _parse_config(path: Path) -> WgConfig:
@@ -163,7 +175,7 @@ def _parse_config(path: Path) -> WgConfig:
 
 
 def _live_ns() -> set[str]:
-    r = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
+    r = subprocess.run([*_escalator(), "ip", "netns", "list"], capture_output=True, text=True)
     return {line.split("(")[0].strip() for line in r.stdout.splitlines() if line.strip()}
 
 
@@ -496,13 +508,16 @@ def _refresh_tui(stdscr) -> None:
 
 
 def _run_script(args: list[str], stdscr) -> str:
-    """Run wg-ns.sh with args via sudo. Restores terminal first. Returns '' on success."""
+    """Run wg-ns.sh (auto-escalates if needed). Restores terminal first. Returns '' on success."""
     ns_script = SCRIPT_DIR / "wg-ns.sh"
     try:
         curses.endwin()
-        proc = subprocess.run(["sudo", f"WG_SHELL_TRACKER={TRACKER_DIR}", str(ns_script)] + args)
+        proc = subprocess.run(
+            [str(ns_script)] + args,
+            env={**os.environ, "WG_SHELL_TRACKER": str(TRACKER_DIR)},
+        )
     except FileNotFoundError:
-        return "sudo or wg-ns.sh not found"
+        return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied"
     except subprocess.TimeoutExpired:
@@ -640,9 +655,8 @@ def tui(stdscr):
                 status = "Nothing to delete."
             elif isinstance(item, StaleSession):
                 if _confirm(stdscr, f" Delete orphaned '{item.ns_name}'? (y/N) "):
-                    subprocess.run(["ip", "netns", "del", item.ns_name], capture_output=True)
-                    (TRACKER_DIR / item.ns_name).unlink(missing_ok=True)
-                    status = f"Deleted {item.ns_name}"
+                    err = _run_script([item.ns_name, "--mode", "delete"], stdscr)
+                    status = f"Deleted {item.ns_name}" if not err else err
                 else:
                     status = "Cancelled."
                 configs, orphaned, current_items = refresh_items()
@@ -685,7 +699,7 @@ def tui(stdscr):
 
 
 def main():
-    err = _check_sudo()
+    err = _check_escalator()
     if err:
         print(f"Error: {err}", file=sys.stderr)
         sys.exit(1)
