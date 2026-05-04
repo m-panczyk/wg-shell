@@ -360,7 +360,7 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
             pass
 
     # ── Hint bar & status bar ─────────────────────────────────────────
-    hint = " ↑↓/jk select   Enter attach/launch   d delete-ns/config   x delete-all-ns   n new   e edit   q quit "
+    hint = " ↑↓/jk/^FB select   gg/G top/bot   ^D/^U detail   Enter launch   dd delete   x del-all-ns   n new   l/e edit   q quit "
     stdscr.attron(curses.A_DIM)
     stdscr.addstr(h - HINT_H - STATUS_H - 1, 0, hint.ljust(w)[:w])
     stdscr.attroff(curses.A_DIM)
@@ -566,6 +566,8 @@ def tui(stdscr):
     list_scroll = 0
     detail_scroll = 0
     status = ""
+    count_buf = ""
+    pending = ""
 
     def refresh_items():
         cfgs, live = find_configs()
@@ -583,20 +585,101 @@ def tui(stdscr):
 
         n_items = len(current_items)
 
+        # Digit prefix accumulation for motion counts (e.g. 3j, 5G)
+        if (ord("1") <= key <= ord("9")) or (key == ord("0") and count_buf):
+            count_buf += chr(key)
+            continue
+
+        count = int(count_buf) if count_buf else 1
+        count_was_set = bool(count_buf)
+        count_buf = ""
+
+        # Two-key sequence: gg — jump to top
+        if pending == "g":
+            pending = ""
+            if key == ord("g"):
+                selected, list_scroll, detail_scroll = 0, 0, 0
+            continue
+
+        # Two-key sequence: dd — delete
+        if pending == "d":
+            pending = ""
+            if key == ord("d"):
+                item = current_items[selected]
+                if item is None:
+                    status = "Nothing to delete."
+                elif isinstance(item, StaleSession):
+                    if _confirm(stdscr, f" Delete orphaned '{item.ns_name}'? (y/N) "):
+                        err = _run_script([item.ns_name, "--mode", "delete"], stdscr)
+                        status = f"Deleted {item.ns_name}" if not err else err
+                    else:
+                        status = "Cancelled."
+                    configs, orphaned, current_items = refresh_items()
+                    selected = min(selected, len(current_items) - 1)
+                elif item.ns_name:
+                    if _confirm(stdscr, f" Delete namespace '{item.ns_name}'? (y/N) "):
+                        err = delete_session(item.ns_name, stdscr)
+                        status = err if err else f"Namespace {item.ns_name} deleted."
+                    else:
+                        status = "Cancelled."
+                    configs, orphaned, current_items = refresh_items()
+                    selected = min(selected, len(current_items) - 1)
+                else:
+                    status = _action_delete(stdscr, item)
+                    if status.startswith("Deleted"):
+                        configs, orphaned, current_items = refresh_items()
+                        selected = min(selected, len(current_items) - 1)
+            continue
+
         # 259/258: xterm arrow keys; 57399/57400: kitty keyboard protocol extended codes
         if key in (curses.KEY_UP, 259, 57399, ord("k"), ord("K")):
-            if selected > 0:
-                selected -= 1
-                detail_scroll = 0
-                if selected < list_scroll:
-                    list_scroll = selected
+            for _ in range(count):
+                if selected > 0:
+                    selected -= 1
+                    detail_scroll = 0
+                    if selected < list_scroll:
+                        list_scroll = selected
 
         elif key in (curses.KEY_DOWN, 258, 57400, ord("j"), ord("J")):  # see UP comment
-            if selected < n_items - 1:
-                selected += 1
-                detail_scroll = 0
-                if selected >= list_scroll + visible:
-                    list_scroll = selected - visible + 1
+            for _ in range(count):
+                if selected < n_items - 1:
+                    selected += 1
+                    detail_scroll = 0
+                    if selected >= list_scroll + visible:
+                        list_scroll = selected - visible + 1
+
+        elif key == ord("G"):
+            selected = min(count - 1, n_items - 1) if count_was_set else n_items - 1
+            list_scroll = max(0, selected - visible + 1)
+            detail_scroll = 0
+
+        elif key == ord("g"):
+            pending = "g"
+
+        elif key == ord("d"):
+            pending = "d"
+
+        elif key == 21:  # Ctrl-u — scroll detail up half page
+            detail_scroll = max(0, detail_scroll - visible // 2)
+
+        elif key == 4:   # Ctrl-d — scroll detail down half page
+            detail_scroll += visible // 2
+
+        elif key == 2:   # Ctrl-b — page list selection backward
+            for _ in range(visible):
+                if selected > 0:
+                    selected -= 1
+                    detail_scroll = 0
+                    if selected < list_scroll:
+                        list_scroll = selected
+
+        elif key == 6:   # Ctrl-f — page list selection forward
+            for _ in range(visible):
+                if selected < n_items - 1:
+                    selected += 1
+                    detail_scroll = 0
+                    if selected >= list_scroll + visible:
+                        list_scroll = selected - visible + 1
 
         elif key == curses.KEY_PPAGE:
             detail_scroll = max(0, detail_scroll - visible)
@@ -620,7 +703,7 @@ def tui(stdscr):
                 _refresh_tui(stdscr)
 
             elif isinstance(item, StaleSession):
-                status = f"Orphaned namespace — press d to delete."
+                status = "Orphaned namespace — press dd to delete."
 
             else:
                 # Config: attach if namespace exists, launch if not
@@ -642,41 +725,13 @@ def tui(stdscr):
                 except StopIteration:
                     selected = 0
 
-        elif key == ord("e"):
+        elif key in (ord("e"), ord("l")):
             if selected < len(configs):
                 updated, status = _action_edit(stdscr, configs[selected])
                 configs, orphaned, current_items = refresh_items()
                 selected = min(selected, len(current_items) - 1)
             else:
                 status = "Select a config to edit."
-
-        elif key == ord("d"):
-            item = current_items[selected]
-            if item is None:
-                status = "Nothing to delete."
-            elif isinstance(item, StaleSession):
-                if _confirm(stdscr, f" Delete orphaned '{item.ns_name}'? (y/N) "):
-                    err = _run_script([item.ns_name, "--mode", "delete"], stdscr)
-                    status = f"Deleted {item.ns_name}" if not err else err
-                else:
-                    status = "Cancelled."
-                configs, orphaned, current_items = refresh_items()
-                selected = min(selected, len(current_items) - 1)
-            elif item.ns_name:
-                # Config has a namespace — delete the namespace
-                if _confirm(stdscr, f" Delete namespace '{item.ns_name}'? (y/N) "):
-                    err = delete_session(item.ns_name, stdscr)
-                    status = err if err else f"Namespace {item.ns_name} deleted."
-                else:
-                    status = "Cancelled."
-                configs, orphaned, current_items = refresh_items()
-                selected = min(selected, len(current_items) - 1)
-            else:
-                # Config with no namespace — delete the config file
-                status = _action_delete(stdscr, item)
-                if status.startswith("Deleted"):
-                    configs, orphaned, current_items = refresh_items()
-                    selected = min(selected, len(current_items) - 1)
 
         elif key == ord("x"):
             all_ns = [c.ns_name for c in configs if c.ns_name] + [s.ns_name for s in orphaned]
