@@ -524,8 +524,6 @@ def _run_script(args: list[str], stdscr) -> str:
         return "wg-ns.sh not found"
     except PermissionError:
         return "Permission denied"
-    except subprocess.TimeoutExpired:
-        return "wg-ns.sh timed out"
     except Exception as exc:
         return str(exc)
     _refresh_tui(stdscr)

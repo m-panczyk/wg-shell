@@ -387,6 +387,7 @@ mkdir -p "$TRACKER"
 
 if [ $# -lt 1 ]; then
     echo "[Error] Usage: wg-ns.sh <config.conf> [--link <interface>] [--mode attach|delete|exec] [--cmd <command>]" >&2
+    echo "        WARNING: --cmd passes its argument directly to 'sh -c' inside the namespace." >&2
     exit 1
 fi
 CONF_PATH="$1"
@@ -444,6 +445,11 @@ _launch_shell() {
 _do_attach() {
     local _target_ns="$1"
     local _tracker_file="${TRACKER}/${_target_ns}"
+
+    if ! ip netns list | grep -qE "^${_target_ns}( |$)"; then
+        echo "[Error] Namespace '${_target_ns}' no longer exists." >&2
+        return 1
+    fi
 
     _existing_conf=$(grep "^CONF=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
     _existing_link=$(grep "^LINK=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
@@ -591,16 +597,15 @@ fi
 # ── Exec Mode — setup ns + WG, run a single command, then cleanup ────
 if [ "$MODE" = "exec" ]; then
     NS_NAME="$(basename "$CONF_PATH" .conf)-$(printf '%s' "$CONF_PATH" | md5sum | cut -c1-6)"
-    WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
-    
+    WORKDIR=$(mktemp -d /tmp/wg-ns-work-XXXXXX)
+
     # Ensure EXIT trap runs even though we don't exec shell
     trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link; rm -rf "$WORKDIR"' EXIT INT TERM
-    
+
     echo "[=== Exec mode: $NS_NAME ===]" >&2
     echo "[Config: ${CONF_PATH}]" >&2
+    # WARNING: --cmd executes the given string as a shell command inside the namespace.
     echo "[Command: ${EXEC_CMD}]" >&2
-    
-    mkdir -p "$WORKDIR"
     
     # 0. Create the network namespace
     if ! ip netns add "$NS_NAME"; then
@@ -713,7 +718,7 @@ fi
 # ── Setup: New Session (Launch Mode) ─────────────────────────────────
 
 NS_NAME="$(basename "$CONF_PATH" .conf)-$(printf '%s' "$CONF_PATH" | md5sum | cut -c1-6)"
-WORKDIR="/tmp/wg-ns-work/${NS_NAME}"
+WORKDIR=$(mktemp -d /tmp/wg-ns-work-XXXXXX)
 
 # EXIT trap only fires on failure (SETUP_DONE=0). On success the namespace persists.
 SETUP_DONE=0
@@ -736,8 +741,6 @@ if ip netns list | grep -qE "^${NS_NAME}( |$)"; then
         exit 0
     fi
 fi
-
-mkdir -p "$WORKDIR"
 
 # 0. Create the network namespace
 echo "[Creating network namespace: ${NS_NAME}]" >&2
