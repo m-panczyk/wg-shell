@@ -251,12 +251,6 @@ def _detail_lines(cfg: WgConfig) -> list[str]:
 
 # ── Session Tracker / Recovery ────────────────────────────────────────
 
-def get_stale_sessions() -> list[StaleSession]:
-    # Legacy wrapper — use find_orphaned_sessions(*find_configs()) instead
-    cfgs, live = find_configs()
-    return find_orphaned_sessions(cfgs, live)
-
-
 # ── Drawing ───────────────────────────────────────────────────────────
 
 def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
@@ -588,6 +582,7 @@ def tui(stdscr):
 
         n_items = len(current_items)
 
+        # 259/258: xterm arrow keys; 57399/57400: kitty keyboard protocol extended codes
         if key in (curses.KEY_UP, 259, 57399, ord("k"), ord("K")):
             if selected > 0:
                 selected -= 1
@@ -595,7 +590,7 @@ def tui(stdscr):
                 if selected < list_scroll:
                     list_scroll = selected
 
-        elif key in (curses.KEY_DOWN, 258, 57400, ord("j"), ord("J")):
+        elif key in (curses.KEY_DOWN, 258, 57400, ord("j"), ord("J")):  # see UP comment
             if selected < n_items - 1:
                 selected += 1
                 detail_scroll = 0
@@ -649,8 +644,8 @@ def tui(stdscr):
         elif key == ord("e"):
             if selected < len(configs):
                 updated, status = _action_edit(stdscr, configs[selected])
-                configs[selected] = replace(updated)
-                current_items = configs + orphaned + [None]
+                configs, orphaned, current_items = refresh_items()
+                selected = min(selected, len(current_items) - 1)
             else:
                 status = "Select a config to edit."
 

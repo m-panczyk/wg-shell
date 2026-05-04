@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# wg-shell namespace engine — portable Linux script (requires bash)
+# wg-shell namespace engine — requires bash (uses local, bash arithmetic, set -eu)
 # Usage: wg-ns.sh <config.conf> [--link <iface>] [--mode attach|delete|exec] [--cmd <cmd>] [--no-gc]
-# Portability target: any modern Linux distro with bash (systemd, Alpine, etc.)
+# Tested on: any modern Linux distro with bash 4+ (systemd, Alpine, etc.)
 
 set -eu
 
@@ -110,7 +110,9 @@ setup_host_bridge() {
     echo "  [veth moved into namespace $NS_NAME]" >&2
 
     # Rename to the conventional veth0 inside the namespace
-    ip -n "$NS_NAME" link set "$_ns_peer" name veth0 2>/dev/null || true
+    if ! ip -n "$NS_NAME" link set "$_ns_peer" name veth0 2>/dev/null; then
+        echo "[Warning] Could not rename $_ns_peer → veth0 in namespace (may already be named veth0)" >&2
+    fi
 
     # 3. Configure NAMESPACE side: bring veth0 UP with IP
     # This is CRITICAL — without it, the interface stays DOWN and no
@@ -155,7 +157,7 @@ setup_host_bridge() {
     iptables -C FORWARD -i "$OUT_IFACE" -o "$BRIDGE_HOST_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
         iptables -A FORWARD -i "$OUT_IFACE" -o "$BRIDGE_HOST_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 
-     echo "[Host bridge ready: ns veth0 in ${BRIDGE_NET}, host gw=172.20.0.1 on $OUT_IFACE]" >&2
+    echo "[Host bridge ready: ns veth0 in ${BRIDGE_NET}, host gw=172.20.0.1 on $OUT_IFACE]" >&2
 }
 
 cleanup_host_bridge() {
@@ -399,7 +401,9 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --link) LINK_IFACE="${2:-}"; shift 2 ;;
         --mode) MODE="${2:-launch}"; shift 2 ;;
-        --cmd) EXEC_CMD="${2:-}"; shift 2 ;;
+        --cmd) EXEC_CMD="${2:-}"
+               echo "[WARNING] --cmd passes its argument directly to 'sh -c' inside the namespace. Validate input before calling." >&2
+               shift 2 ;;
         --no-gc) NO_GC=1; shift ;;
         *) echo "[Error] Unknown argument: $1"; exit 1 ;;
     esac
@@ -588,7 +592,7 @@ $stale_ns_list
 EOF3
                     exit 0
                     ;;
-                *) echo "[Skipping cleanup]"; exit 0 ;;
+                *) echo "[Skipping cleanup]" ;;  # fall through to launch new session
             esac
         fi
     fi
@@ -620,7 +624,7 @@ if [ "$MODE" = "exec" ]; then
     # 0b. Backup HOST /etc/resolv.conf
     backup_host_dns
 
-     # 0c. Host bridge — first ensure ns veth0 is clean (fixes stale interfaces)
+    # 0c. Host bridge — first ensure ns veth0 is clean (fixes stale interfaces)
     ip -n "$NS_NAME" link del veth0 2>/dev/null || true
     
     if ! setup_host_bridge; then
@@ -642,7 +646,7 @@ if [ "$MODE" = "exec" ]; then
     fi
     echo "[WireGuard interface is up]" >&2
     
-     # Re-configure bridge veth0 after wg-quick
+    # Re-configure bridge veth0 after wg-quick
     ip -n "$NS_NAME" link set veth0 up 2>&1 || { echo "[Error] Failed to bring veth0 UP!" >&2; ip netns del "$NS_NAME"; exit 1; }
     
     # Fix routes: remove stale default, add bridge default
@@ -798,7 +802,7 @@ echo "[WireGuard interface is up]" >&2
 
 # After wg-quick, re-configure bridge veth0 (wg-quick may have reset it)
 echo "[Re-configuring bridge interface in namespace]" >&2
-  ip -n "$NS_NAME" link set veth0 up 2>&1 || { echo "[Error] Failed to bring veth0 UP!" >&2; ip netns del "$NS_NAME" 2>/dev/null; exit 1; }
+ip -n "$NS_NAME" link set veth0 up 2>&1 || { echo "[Error] Failed to bring veth0 UP!" >&2; ip netns del "$NS_NAME" 2>/dev/null; exit 1; }
 echo "  veth0 link state: $(ip -n "$NS_NAME" link show veth0 2>&1 | grep -o 'state [A-Z]*')" >&2
 echo "  veth0 addresses: $(ip -n "$NS_NAME" addr show dev veth0 2>&1 | grep inet | tr '\n' ' ')" >&2
 

@@ -48,23 +48,25 @@ run_test() {
 # A1: Python syntax check
 python3 -m py_compile "$PROJECT_DIR/launch.py" &&     pass "launch.py syntax valid" || fail "launch.py has syntax errors"
 
-# A2: Shell script syntax check (dash-compatible)
-if /bin/sh -n "$PROJECT_DIR/wg-ns.sh" 2>/dev/null; then
-    pass "wg-ns.sh syntax valid (POSIX sh)"
+# A2: Shell script syntax check (bash — wg-ns.sh requires bash, not POSIX sh)
+if bash -n "$PROJECT_DIR/wg-ns.sh" 2>/dev/null; then
+    pass "wg-ns.sh syntax valid (bash)"
 else
-    fail "wg-ns.sh has POSIX syntax errors"
+    fail "wg-ns.sh has bash syntax errors"
 fi
 
-# A3: Config directory exists and has configs
-if [ -d "$PROJECT_DIR/configs/vpn" ]; then
-    CONF_COUNT=$(find "$PROJECT_DIR/configs/vpn" -name '*.conf' | wc -l)
+# A3: Config directory exists and has configs (respects WG_SHELL_CONFIGS env var)
+_xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+CONFIGS_DIR="${WG_SHELL_CONFIGS:-$_xdg_cfg/wg-shell/configs}"
+if [ -d "$CONFIGS_DIR" ]; then
+    CONF_COUNT=$(find "$CONFIGS_DIR" -name '*.conf' | wc -l)
     if [ "$CONF_COUNT" -gt 0 ]; then
-        pass "Config directory found ($CONF_COUNT configs)"
+        pass "Config directory found ($CONF_COUNT configs in $CONFIGS_DIR)"
     else
-        fail "No .conf files in configs/vpn/"
+        skip "No .conf files in $CONFIGS_DIR (expected in dev/CI)"
     fi
 else
-    fail "configs/vpn/ directory missing"
+    skip "Config directory $CONFIGS_DIR missing (expected in dev/CI)"
 fi
 
 # A4: wg-ns.sh is executable
@@ -94,7 +96,9 @@ except ImportError as e:
     print(f"FAIL:{e}")
     sys.exit(1)
 
-configs_dir = os.environ.get('PROJECT_DIR', '/home/seth/Projekty/wireguard-shell') + '/configs/vpn/'
+import pathlib
+_xdg = os.environ.get('XDG_CONFIG_HOME', str(pathlib.Path.home() / '.config'))
+configs_dir = os.environ.get('WG_SHELL_CONFIGS', f'{_xdg}/wg-shell/configs') + '/'
 found = 0; errors = 0; bad_ips = []
 
 for user_dir in sorted(glob.glob(configs_dir + '*/')):
@@ -129,8 +133,10 @@ for user_dir in sorted(glob.glob(configs_dir + '*/')):
             errors += 1
             bad_ips.append(f"{path}: {e}")
 
-if errors == 0:
+if errors == 0 and found > 0:
     print(f"PASSED:{found} configs validated, all have 4+ AllowedIPs")
+elif errors == 0 and found == 0:
+    print(f"SKIPPED:no configs found in {configs_dir.rstrip('/')}")
 else:
     for err in bad_ips:
         print(f"ERROR: {err}", file=sys.stderr)
@@ -142,6 +148,9 @@ RESULT=$(PROJECT_DIR="$PROJECT_DIR" python3 "$PY_TEST" 2>&1 || echo "FAILED:")
 if echo "$RESULT" | grep -q "^PASSED:"; then
     COUNT=$(echo "$RESULT" | cut -d: -f2)
     pass "Config parsing ($COUNT configs, all have 4+ AllowedIPs)"
+elif echo "$RESULT" | grep -q "^SKIPPED:"; then
+    MSG=$(echo "$RESULT" | cut -d: -f2-)
+    skip "Config parsing: $MSG"
 else
     FAIL=$((FAIL + 1))
     echo "  [FAIL] Config validation failed:"

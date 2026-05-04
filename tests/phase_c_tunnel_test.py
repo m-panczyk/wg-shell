@@ -22,13 +22,31 @@ def ns_exec(ns, cmd):
     return subprocess.run(full, shell=True, capture_output=True, text=True)
 
 
+def _find_any_conf(configs_dir: str) -> str | None:
+    """Return path to the first .conf file found under configs_dir, or None."""
+    import glob
+    confs = sorted(glob.glob(f"{configs_dir}/**/*.conf", recursive=True))
+    return confs[0] if confs else None
+
+
 def main():
     # Compute project root from script location
     pd = os.environ.get("PROJECT_DIR")
     if not pd or pd == "/opt/wg-shell":
         script_dir = os.path.dirname(os.path.abspath(__file__))
         pd = os.path.normpath(os.path.join(script_dir, ".."))
-    conf_file = f"{pd}/configs/vpn/user02/wg-k8s.conf"
+
+    # Resolve configs directory (respects WG_SHELL_CONFIGS / XDG_CONFIG_HOME)
+    import pathlib
+    xdg = os.environ.get("XDG_CONFIG_HOME", str(pathlib.Path.home() / ".config"))
+    configs_dir = os.environ.get("WG_SHELL_CONFIGS", f"{xdg}/wg-shell/configs")
+
+    # Legacy fallback: project-local configs/vpn/ (old layout)
+    legacy_conf = f"{pd}/configs/vpn/user02/wg-k8s.conf"
+    conf_file = legacy_conf if os.path.isfile(legacy_conf) else _find_any_conf(configs_dir)
+    if conf_file is None:
+        print(f"  [SKIP] No .conf files found in {configs_dir} — skipping Phase C")
+        return
 
     # ---- C1: WireGuard kernel availability ----
     print("\n=== C1: WireGuard Kernel Availability ===")
@@ -54,7 +72,7 @@ def main():
         with open(conf_file) as f:
             content = f.read()
     except FileNotFoundError:
-        print("  [FAIL] user02 config not found at", conf_file)
+        print(f"  [SKIP] Config not found at {conf_file}")
         return
 
     # Parse WireGuard config sections
