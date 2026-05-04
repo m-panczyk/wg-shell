@@ -176,8 +176,9 @@ def _live_ns() -> set[str]:
 
 def find_configs() -> tuple[list[WgConfig], set[str]]:
     """Return (configs, live_ns_set). Ghost tracker files are pruned. live_ns_set shared with caller."""
-    CONFIGS_DIR.mkdir(exist_ok=True)
     live = _live_ns()
+    if not CONFIGS_DIR.exists():
+        return [], live
 
     # Load all tracker files once
     trackers: dict[str, dict[str, str]] = {}

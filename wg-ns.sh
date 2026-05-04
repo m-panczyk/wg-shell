@@ -42,9 +42,11 @@ ORIGINAL_USER="${ORIGINAL_USER:-${SUDO_USER:-${DOAS_USER:-root}}}"
 # We use md5 truncated to 8 chars to generate unique short names.
 BRIDGE_HOST_IFACE=""   # e.g., "vbg_a3f1b9c2" (always ≤13 chars)
 LINK_VETH_HOST=""      # equipment veth host side, for cleanup
-BRIDGE_NET="172.20.0.0/24"
-BRIDGE_GW_HOST="172.20.0.1/24"
-OUT_IFACE=""           # dynamic outbound interface from ip route (fixes C2 leak)
+BRIDGE_NET=""          # computed per-session: unique /30 subnet derived from NS_NAME
+BRIDGE_GW_HOST=""      # computed per-session: host-side veth CIDR (with /30)
+BRIDGE_GW_ADDR=""      # computed per-session: host-side gateway IP (no prefix)
+BRIDGE_NS_IP=""        # computed per-session: ns-side veth CIDR (with /30)
+OUT_IFACE=""           # dynamic outbound interface from ip route
 
 # ── Helpers ──────────────────────────────────────────────────────────
 
@@ -61,6 +63,28 @@ short_name() {
     # md5sum or sha256sum → first 8 hex chars → prefix_XXXXXXXX (max 13)
     _hash=$(printf '%s' "$_input" | head -c 200 | md5sum | cut -c1-8)
     echo "${_prefix}_${_hash}"
+}
+
+# Derive a unique /30 bridge subnet from NS_NAME so concurrent sessions never
+# share bridge IPs or iptables rules.  Each /30 gives .1 (host gw) and .2 (ns).
+compute_bridge_addrs() {
+    local _nb
+    _nb=$(printf '%s' "$NS_NAME" | md5sum | cut -c1-4)
+    local _o3=$(( 16#${_nb:0:2} ))
+    local _o4=$(( (16#${_nb:2:2} & 0x3F) * 4 ))   # 0–252 in steps of 4
+    BRIDGE_NET="172.20.${_o3}.${_o4}/30"
+    BRIDGE_GW_ADDR="172.20.${_o3}.$((_o4 + 1))"
+    BRIDGE_GW_HOST="${BRIDGE_GW_ADDR}/30"
+    BRIDGE_NS_IP="172.20.${_o3}.$((_o4 + 2))/30"
+}
+
+# Atomically write tracker fields (mktemp + mv avoids partial-write corruption).
+write_tracker() {
+    local _target="$1"; shift
+    local _tmp
+    _tmp=$(mktemp "${_target}.XXXXXX") || return 1
+    printf '%s\n' "$@" > "$_tmp"
+    mv -f "$_tmp" "$_target"
 }
 
 # ── Host Bridge: veth pair + NAT masquerading ────────────────────────
@@ -117,8 +141,8 @@ setup_host_bridge() {
     # 3. Configure NAMESPACE side: bring veth0 UP with IP
     # This is CRITICAL — without it, the interface stays DOWN and no
     # traffic can flow through the bridge to reach the WG endpoint.
-    ip -n "$NS_NAME" addr add "172.20.0.2/24" dev veth0 2>&1 && \
-        echo "  [ns: added IP 172.20.0.2/24 to veth0]" || {
+    ip -n "$NS_NAME" addr add "$BRIDGE_NS_IP" dev veth0 2>&1 && \
+        echo "  [ns: added IP $BRIDGE_NS_IP to veth0]" || {
             echo "[Warning] Could not set IP on ns veth0 (may already exist)" >&2
         }
     ip -n "$NS_NAME" link set veth0 up 2>&1 && \
@@ -128,8 +152,8 @@ setup_host_bridge() {
     # Verify
     echo "  [ns veth0 status: $(ip -n "$NS_NAME" link show veth0 | head -1)]" >&2
     # Add default route through bridge (needed BEFORE wg-quick so it can resolve peers via DNS)
-    ip -n "$NS_NAME" route add default via 172.20.0.1 dev veth0 2>&1 && \
-        echo "  [ns: default route added via 172.20.0.1]" || {
+    ip -n "$NS_NAME" route add default via "$BRIDGE_GW_ADDR" dev veth0 2>&1 && \
+        echo "  [ns: default route added via $BRIDGE_GW_ADDR]" || {
             echo "[Warning] Could not set default route for DNS resolution" >&2
         }
 
@@ -157,7 +181,7 @@ setup_host_bridge() {
     iptables -C FORWARD -i "$OUT_IFACE" -o "$BRIDGE_HOST_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
         iptables -A FORWARD -i "$OUT_IFACE" -o "$BRIDGE_HOST_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 
-    echo "[Host bridge ready: ns veth0 in ${BRIDGE_NET}, host gw=172.20.0.1 on $OUT_IFACE]" >&2
+    echo "[Host bridge ready: ns veth0 in ${BRIDGE_NET}, host gw=${BRIDGE_GW_ADDR} on $OUT_IFACE]" >&2
 }
 
 cleanup_host_bridge() {
@@ -216,25 +240,8 @@ cleanup_veth_link() {
 # a previous bootstrap run) and recovers from systemd-resolved sources.
 backup_host_dns() {
     [ -f /etc/resolv.conf ] || return 0
-
-    _resolvereal_dns=$(grep -c 'nameserver' /etc/resolv.conf 2>/dev/null || echo "0")
-    if [ "$_resolvereal_dns" -le 2 ] && \
-       ! grep -q 'search \|domain \|systemd-resolved\|resolvectl\|127\.0\.0\.53\|192\.168' /etc/resolv.conf 2>/dev/null; then
-        echo "[WARN] /etc/resolv.conf appears corrupted by previous bootstrap — attempting auto-restore" >&2
-        if [ -f /run/systemd/resolve/resolv.conf ]; then
-            cp /run/systemd/resolve/resolv.conf "${WORKDIR}/dns.bak"
-            echo "[Auto-restored from /run/systemd/resolve/resolv.conf]" >&2
-        elif [ -f /run/systemd/networkd/resolv.conf ]; then
-            cp /run/systemd/networkd/resolv.conf "${WORKDIR}/dns.bak"
-            echo "[Auto-restored from /run/systemd/networkd/resolv.conf]" >&2
-        else
-            printf "# Managed by wireguard-shell (auto-recovery)\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n" > "${WORKDIR}/dns.bak"
-            echo "[Used fallback DNS config]" >&2
-        fi
-    else
-        cp /etc/resolv.conf "${WORKDIR}/dns.bak"
-        echo "[Host DNS backup saved]" >&2
-    fi
+    cp /etc/resolv.conf "${WORKDIR}/dns.bak"
+    echo "[Host DNS backup saved]" >&2
 }
 
 bootstrap_namespace_dns() {
@@ -315,16 +322,19 @@ parse_link_address() {
 # Input: 192.168.5.0/24 → NS_IP=192.168.5.2 HOST_IP=192.168.5.1
 derive_veth_ips() {
     local cidr="$1"
-    # Extract network prefix (everything before /)
     local _net="${cidr%/*}"
-    # Get last octet and increment for host, decrement for ns gateway
-    local _last
-    _last=$(printf '%s' "$_net" | cut -d. -f4)
-    if [ "$((_last + 2))" -gt 254 ]; then
-        echo "[Error] derive_veth_ips: last octet ${_last} too high (would exceed 254)" >&2
+    local _prefix="${cidr#*/}"
+    # Normalize raw IP to network base by masking off host bits in the last octet.
+    # This handles inputs like "192.168.5.100/24" → base .0 → host .1, ns .2.
+    local _host_bits=$(( 32 - _prefix ))
+    local _last_raw
+    _last_raw=$(printf '%s' "$_net" | cut -d. -f4)
+    local _net_last=$(( _last_raw & ~(( (1 << _host_bits) - 1 )) & 0xFF ))
+    if [ "$((_net_last + 2))" -gt 254 ]; then
+        echo "[Error] derive_veth_ips: network base last octet too high (would exceed 254)" >&2
         return 1
     fi
-    printf '%d %d' "$((_last + 1))" "$((_last + 2))"
+    printf '%d %d' "$((_net_last + 1))" "$((_net_last + 2))"
 }
 
 # ── Equipment VETH Link (USB ethernet access) ────────────────────────
@@ -459,10 +469,10 @@ _do_attach() {
     _existing_link=$(grep "^LINK=" "$_tracker_file" 2>/dev/null | cut -d= -f2- || true)
 
     # Update tracker PID so TUI can show "attached" state
-    { echo "PARENT_PID=$$"
-      [ -n "$_existing_conf" ] && echo "CONF=$_existing_conf"
-      [ -n "$_existing_link" ] && echo "LINK=$_existing_link"
-    } > "$_tracker_file"
+    local _tf_args=("PARENT_PID=$$")
+    [ -n "$_existing_conf" ] && _tf_args+=("CONF=$_existing_conf")
+    [ -n "$_existing_link" ] && _tf_args+=("LINK=$_existing_link")
+    write_tracker "$_tracker_file" "${_tf_args[@]}"
 
     NS_NAME="$_target_ns"
     echo "[Attaching shell to namespace: ${NS_NAME} as ${ORIGINAL_USER}]" >&2
@@ -470,10 +480,10 @@ _do_attach() {
     _launch_shell "$NS_NAME"
 
     # Shell exited — clear PARENT_PID so TUI shows namespace as idle (not attached)
-    { echo "PARENT_PID="
-      [ -n "$_existing_conf" ] && echo "CONF=$_existing_conf"
-      [ -n "$_existing_link" ] && echo "LINK=$_existing_link"
-    } > "$_tracker_file"
+    _tf_args=("PARENT_PID=")
+    [ -n "$_existing_conf" ] && _tf_args+=("CONF=$_existing_conf")
+    [ -n "$_existing_link" ] && _tf_args+=("LINK=$_existing_link")
+    write_tracker "$_tracker_file" "${_tf_args[@]}"
 }
 
 # ── Garbage Collection (Stale Session Sweep) ─────────────────────────
@@ -601,6 +611,7 @@ fi
 # ── Exec Mode — setup ns + WG, run a single command, then cleanup ────
 if [ "$MODE" = "exec" ]; then
     NS_NAME="$(basename "$CONF_PATH" .conf)-$(printf '%s' "$CONF_PATH" | md5sum | cut -c1-6)"
+    compute_bridge_addrs
     WORKDIR=$(mktemp -d /tmp/wg-ns-work-XXXXXX)
 
     # Ensure EXIT trap runs even though we don't exec shell
@@ -651,21 +662,23 @@ if [ "$MODE" = "exec" ]; then
     
     # Fix routes: remove stale default, add bridge default
     ip -n "$NS_NAME" route del default 2>/dev/null || true
-    ip -n "$NS_NAME" route add default via 172.20.0.1 dev veth0 && \
-        echo "  default route set: via 172.20.0.1 (bridge)" >&2 || {
+    ip -n "$NS_NAME" route add default via "$BRIDGE_GW_ADDR" dev veth0 && \
+        echo "  default route set: via $BRIDGE_GW_ADDR (bridge)" >&2 || {
         echo "[Error] Failed to set default route!" >&2; ip netns del "$NS_NAME"; exit 1
     }
-    
+
     # Restore original DNS
     restore_namespace_dns
-    
+
     # Equipment link if requested
     if [ -n "$LINK_IFACE" ]; then
         setup_veth_link || echo "[Warning] Equipment link failed, continuing" >&2
     fi
-    
+
     # Write tracker so GC knows about it (even for exec mode)
-    { echo "PARENT_PID=$$"; echo "CONF=$CONF_PATH"; [ -n "$LINK_IFACE" ] && echo "LINK=$LINK_IFACE"; } > "${TRACKER}/${NS_NAME}"
+    _tf_args=("PARENT_PID=$$" "CONF=$CONF_PATH")
+    [ -n "$LINK_IFACE" ] && _tf_args+=("LINK=$LINK_IFACE")
+    write_tracker "${TRACKER}/${NS_NAME}" "${_tf_args[@]}"
     
     # === Run the command inside the namespace ===
     echo "[=== Running: ${EXEC_CMD} ===]" >&2
@@ -702,6 +715,7 @@ fi
 if [ "$MODE" = "delete" ]; then
     _target_ns="${CONF_PATH}"
     NS_NAME="$_target_ns"
+    compute_bridge_addrs
     BRIDGE_HOST_IFACE=$(short_name "vbg" "$NS_NAME")
     OUT_IFACE=$(ip -4 route show default | awk '/^default/ {print $5; exit}')
     _tracker_file="${TRACKER}/${_target_ns}"
@@ -727,6 +741,7 @@ fi
 # ── Setup: New Session (Launch Mode) ─────────────────────────────────
 
 NS_NAME="$(basename "$CONF_PATH" .conf)-$(printf '%s' "$CONF_PATH" | md5sum | cut -c1-6)"
+compute_bridge_addrs
 WORKDIR=$(mktemp -d /tmp/wg-ns-work-XXXXXX)
 
 # EXIT trap only fires on failure (SETUP_DONE=0). On success the namespace persists.
@@ -809,8 +824,8 @@ echo "  veth0 addresses: $(ip -n "$NS_NAME" addr show dev veth0 2>&1 | grep inet
 # Remove stale default route (wg-quick may have added WG-specific ones)
 ip -n "$NS_NAME" route del default 2>/dev/null || true
 # Add default route through bridge for all non-WG traffic
-ip -n "$NS_NAME" route add default via 172.20.0.1 dev veth0 && \
-    echo "  default route set: via 172.20.0.1 (bridge)" >&2 || {
+ip -n "$NS_NAME" route add default via "$BRIDGE_GW_ADDR" dev veth0 && \
+    echo "  default route set: via $BRIDGE_GW_ADDR (bridge)" >&2 || {
         echo "[Error] Failed to set default route in namespace!" >&2
         ip netns del "$NS_NAME" 2>/dev/null; exit 1
     }
@@ -825,7 +840,9 @@ if [ -n "$LINK_IFACE" ]; then
 fi
 
 # Write tracker — PARENT_PID empty until first attach
-{ echo "PARENT_PID="; echo "CONF=$CONF_PATH"; [ -n "$LINK_IFACE" ] && echo "LINK=$LINK_IFACE"; } > "${TRACKER}/${NS_NAME}"
+_tf_args=("PARENT_PID=" "CONF=$CONF_PATH")
+[ -n "$LINK_IFACE" ] && _tf_args+=("LINK=$LINK_IFACE")
+write_tracker "${TRACKER}/${NS_NAME}" "${_tf_args[@]}"
 
 # Setup complete — namespace persists from here on; trap is now a no-op
 SETUP_DONE=1

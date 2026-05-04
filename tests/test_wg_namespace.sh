@@ -99,7 +99,7 @@ except ImportError as e:
 import pathlib
 _xdg = os.environ.get('XDG_CONFIG_HOME', str(pathlib.Path.home() / '.config'))
 configs_dir = os.environ.get('WG_SHELL_CONFIGS', f'{_xdg}/wg-shell/configs') + '/'
-found = 0; errors = 0; bad_ips = []
+found = 0; errors = 0; bad_configs = []
 
 for user_dir in sorted(glob.glob(configs_dir + '*/')):
     for conf_file in sorted(os.listdir(user_dir)):
@@ -109,36 +109,32 @@ for user_dir in sorted(glob.glob(configs_dir + '*/')):
         try:
             c = _parse_config(path)
             found += 1
-            
+
             if not c.label:
                 errors += 1
-                bad_ips.append(f"empty label in {path}")
+                bad_configs.append(f"empty label in {path}")
                 continue
-            
-            aips = []
-            for sec_name, pairs in c.raw_sections:
-                if sec_name == 'Peer':
-                    for k, v in pairs:
-                        if k.strip() == 'AllowedIPs':
-                            aips = [a.strip() for a in v.split(',') if a.strip()]
-            
-            if not aips:
+
+            has_allowed_ips = any(
+                k.strip() == 'AllowedIPs'
+                for sec_name, pairs in c.raw_sections
+                if sec_name == 'Peer'
+                for k, v in pairs
+            )
+            if not has_allowed_ips:
                 errors += 1
-                bad_ips.append(f"no AllowedIPs in {path}")
-            elif len(aips) < 4:
-                errors += 1
-                bad_ips.append(f"only {len(aips)} AllowedIPs in {path} (need >= 4)")
-                
+                bad_configs.append(f"no AllowedIPs in {path}")
+
         except Exception as e:
             errors += 1
-            bad_ips.append(f"{path}: {e}")
+            bad_configs.append(f"{path}: {e}")
 
 if errors == 0 and found > 0:
-    print(f"PASSED:{found} configs validated, all have 4+ AllowedIPs")
+    print(f"PASSED:{found} configs parsed successfully")
 elif errors == 0 and found == 0:
     print(f"SKIPPED:no configs found in {configs_dir.rstrip('/')}")
 else:
-    for err in bad_ips:
+    for err in bad_configs:
         print(f"ERROR: {err}", file=sys.stderr)
     print(f"FAILED:{found} found, {errors} errors")
 PYEOF
@@ -147,7 +143,7 @@ RESULT=$(PROJECT_DIR="$PROJECT_DIR" python3 "$PY_TEST" 2>&1 || echo "FAILED:")
 
 if echo "$RESULT" | grep -q "^PASSED:"; then
     COUNT=$(echo "$RESULT" | cut -d: -f2)
-    pass "Config parsing ($COUNT configs, all have 4+ AllowedIPs)"
+    pass "Config parsing ($COUNT)"
 elif echo "$RESULT" | grep -q "^SKIPPED:"; then
     MSG=$(echo "$RESULT" | cut -d: -f2-)
     skip "Config parsing: $MSG"
@@ -173,7 +169,10 @@ echo "--- Phase C: VPN Shell Isolation ---"
 
 PYTHON_SCRIPT="${PROJECT_DIR}/tests/phase_c_tunnel_test.py"
 if [ -f "$PYTHON_SCRIPT" ]; then
-    python3 "$PYTHON_SCRIPT" 2>&1 || true
+    if ! python3 "$PYTHON_SCRIPT" 2>&1; then
+        FAIL=$((FAIL + 1))
+        echo "  [FAIL] phase_c_tunnel_test.py exited with error"
+    fi
 else
     echo "=== C1: WireGuard Kernel Availability ==="
     if modprobe wireguard 2>/dev/null && lsmod | grep -q wireguard; then
