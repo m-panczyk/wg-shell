@@ -84,6 +84,8 @@ write_tracker() {
     local _tmp
     _tmp=$(mktemp "${_target}.XXXXXX") || return 1
     printf '%s\n' "$@" > "$_tmp"
+    # mktemp creates 600 (root-only); the non-root TUI must be able to read tracker files.
+    chmod 644 "$_tmp"
     mv -f "$_tmp" "$_target"
 }
 
