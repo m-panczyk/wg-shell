@@ -4,6 +4,7 @@
 import curses
 import hashlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -436,7 +437,7 @@ def _input_prompt(stdscr, prompt: str) -> str | None:
 def _open_vim(stdscr, path: Path):
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vim"
     curses.endwin()
-    subprocess.call([editor, str(path)])
+    subprocess.call(shlex.split(editor) + [str(path)])
     stdscr.refresh()
     curses.doupdate()
 
