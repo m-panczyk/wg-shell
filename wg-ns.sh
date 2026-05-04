@@ -602,11 +602,16 @@ if [ "$MODE" = "exec" ]; then
     # Ensure EXIT trap runs even though we don't exec shell
     trap 'cleanup_tracker; cleanup_host_bridge; cleanup_veth_link; rm -rf "$WORKDIR"' EXIT INT TERM
 
+    if [ ! -f "$CONF_PATH" ]; then
+        echo "[Error] Config file not found: ${CONF_PATH}" >&2
+        exit 1
+    fi
+
     echo "[=== Exec mode: $NS_NAME ===]" >&2
     echo "[Config: ${CONF_PATH}]" >&2
     # WARNING: --cmd executes the given string as a shell command inside the namespace.
     echo "[Command: ${EXEC_CMD}]" >&2
-    
+
     # 0. Create the network namespace
     if ! ip netns add "$NS_NAME"; then
         echo "[Error] Failed to create namespace '${NS_NAME}'." >&2; exit 1
