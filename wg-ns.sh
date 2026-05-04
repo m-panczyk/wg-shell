@@ -92,9 +92,9 @@ write_tracker() {
 # external network. Only AllowedIPs routes exist; everything else drops.
 #
 # Architecture:
-#   namespace veth0(172.20.0.x/24) ─veth──► vbg-hash(172.20.0.1/24) → OUT_IFACE
-#                                                 ↑ NAT/masquerade
-#   ns routes: AllowedIPs → tun0, everything else → default gw 172.20.0.1
+#   namespace veth0(BRIDGE_NS_IP/30) ─veth──► vbg-hash(BRIDGE_GW_HOST/30) → OUT_IFACE
+#                                                   ↑ NAT/masquerade
+#   ns routes: AllowedIPs → tun0, everything else → default gw BRIDGE_GW_ADDR
 
 setup_host_bridge() {
     # Discover outbound physical interface from routing table (fixes C2: no hardcoded wlan0)
