@@ -10,7 +10,7 @@ A lightweight terminal UI for managing WireGuard configurations and launching is
 
 ## Quick Start
 
-1. Place your `.conf` files in `configs/vpn/`.
+1. Place your `.conf` files in `~/.config/wg-shell/configs/<group>/` (one `.conf` per subdirectory).
 2. Run: `python3 launch.py`
 3. Select a config and press **Enter**.
 
@@ -24,7 +24,7 @@ To configure USB-connected devices (PLCs, switches) while keeping internet on th
    Interface = enp3s0u1  # Physical USB-ethernet device name
    Address = 192.168.5.0/24  # Subnet — host gets .1, namespace eq0 gets .2
    ```
-   If `Address` is omitted, defaults to `192.168.5.x/24`. The IPs are auto-derived: host=network+1, ns=gateway+2 (e.g., `/24` → 192.168.5.1/24 host, 192.168.5.2/24 ns).
+   If `Address` is omitted, defaults to `192.168.5.x/24`. The IPs are auto-derived: host=network+1, ns=network+2 (e.g., `192.168.5.0/24` → host `192.168.5.1`, ns `192.168.5.2`).
 
 2. Launch normally — equipment link is enabled automatically when the config contains a `[Link]` section.
 3. The shell will have `wg0` for VPN traffic and `eq0` (VETH link) for direct equipment access.
@@ -32,12 +32,12 @@ To configure USB-connected devices (PLCs, switches) while keeping internet on th
 ## Architecture
 
 * **`launch.py`**: Python TUI for config discovery, parsing, and workflow.
-* **`wg-ns.sh`**: Strict POSIX shell engine handling namespace lifecycle, routing, and DNS preservation.
+* **`wg-ns.sh`**: Bash 4+ shell engine handling namespace lifecycle, routing, and DNS preservation.
 * **`/run/wg-shell`** (or `$WG_SHELL_TRACKER`): Session state directory for tracking active/orphaned namespaces.
 
 ## Troubleshooting
 
-* **"Stale session" warnings on startup?** A previous terminal crashed or SSH dropped. Press **Enter** on the stale entry to recover it, or **d** to force-remove the orphaned namespace.
+* **"Stale session" warnings on startup?** A previous terminal crashed or SSH dropped. In the TUI, select the config (shown with `*`) and press **Enter** to reattach, or **dd** to force-remove the orphaned namespace.
 * **No DNS inside the shell?** `wg-quick` overwrites `/etc/resolv.conf`. The engine automatically saves and restores your host's DNS configuration on every launch.
 
 ## Known Limitations

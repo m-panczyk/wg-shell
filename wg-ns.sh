@@ -10,9 +10,11 @@ set -eu
 if [ "$(id -u)" -ne 0 ]; then
     _orig_user="$(id -un)"
     if command -v sudo >/dev/null 2>&1; then
-        exec sudo env ORIGINAL_USER="$_orig_user" WG_SHELL_TRACKER="${WG_SHELL_TRACKER:-}" "$0" "$@"
+        [ "${WG_SHELL_DEBUG:-0}" = "1" ] && echo "[DEBUG] Escalating privileges via sudo (uid=$(id -u) → 0)" >&2
+        exec sudo env ORIGINAL_USER="$_orig_user" WG_SHELL_TRACKER="${WG_SHELL_TRACKER:-}" WG_SHELL_DEBUG="${WG_SHELL_DEBUG:-0}" "$0" "$@"
     elif command -v doas >/dev/null 2>&1; then
-        exec doas env ORIGINAL_USER="$_orig_user" WG_SHELL_TRACKER="${WG_SHELL_TRACKER:-}" "$0" "$@"
+        [ "${WG_SHELL_DEBUG:-0}" = "1" ] && echo "[DEBUG] Escalating privileges via doas (uid=$(id -u) → 0)" >&2
+        exec doas env ORIGINAL_USER="$_orig_user" WG_SHELL_TRACKER="${WG_SHELL_TRACKER:-}" WG_SHELL_DEBUG="${WG_SHELL_DEBUG:-0}" "$0" "$@"
     else
         echo "[Error] Root access required — install sudo or doas, or run as root." >&2
         exit 1
@@ -33,6 +35,7 @@ CONF_PATH=""
 LINK_IFACE=""
 MODE="launch"
 ORIGINAL_USER="${ORIGINAL_USER:-${SUDO_USER:-${DOAS_USER:-root}}}"
+DEBUG="${WG_SHELL_DEBUG:-0}"
 
 # ── Bridge state (namespace → host internet) ─────────────────────────
 # A veth pair connects the namespace to the host's outbound interface.
@@ -417,6 +420,7 @@ while [ $# -gt 0 ]; do
                echo "[WARNING] --cmd passes its argument directly to 'sh -c' inside the namespace. Validate input before calling." >&2
                shift 2 ;;
         --no-gc) NO_GC=1; shift ;;
+        --debug) DEBUG=1; WG_SHELL_DEBUG=1; export WG_SHELL_DEBUG; shift ;;
         *) echo "[Error] Unknown argument: $1"; exit 1 ;;
     esac
 done
@@ -678,7 +682,8 @@ if [ "$MODE" = "exec" ]; then
     fi
 
     # Write tracker so GC knows about it (even for exec mode)
-    _tf_args=("PARENT_PID=$$" "CONF=$CONF_PATH")
+    _conf_hash=$(md5sum "$CONF_PATH" 2>/dev/null | cut -c1-8 || echo "")
+    _tf_args=("PARENT_PID=$$" "CONF=$CONF_PATH" "CONF_HASH=$_conf_hash" "CREATED_AT=$(date +%s)")
     [ -n "$LINK_IFACE" ] && _tf_args+=("LINK=$LINK_IFACE")
     write_tracker "${TRACKER}/${NS_NAME}" "${_tf_args[@]}"
     
@@ -842,7 +847,8 @@ if [ -n "$LINK_IFACE" ]; then
 fi
 
 # Write tracker — PARENT_PID empty until first attach
-_tf_args=("PARENT_PID=" "CONF=$CONF_PATH")
+_conf_hash=$(md5sum "$CONF_PATH" 2>/dev/null | cut -c1-8 || echo "")
+_tf_args=("PARENT_PID=" "CONF=$CONF_PATH" "CONF_HASH=$_conf_hash" "CREATED_AT=$(date +%s)")
 [ -n "$LINK_IFACE" ] && _tf_args+=("LINK=$LINK_IFACE")
 write_tracker "${TRACKER}/${NS_NAME}" "${_tf_args[@]}"
 

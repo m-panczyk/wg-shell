@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -16,6 +17,15 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 _xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 CONFIGS_DIR = Path(os.environ.get("WG_SHELL_CONFIGS", _xdg_config / "wg-shell" / "configs"))
 TRACKER_DIR = Path(os.environ.get("WG_SHELL_TRACKER", "/run/wg-shell"))
+
+_DEBUG = os.environ.get("WG_SHELL_DEBUG") == "1"
+_debug_log = open("/tmp/wg-shell-debug.log", "a") if _DEBUG else None  # noqa: SIM115
+
+
+def _dbg(msg: str) -> None:
+    if _debug_log:
+        _debug_log.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+        _debug_log.flush()
 
 
 def config_ns_name(path: Path) -> str:
@@ -59,6 +69,7 @@ class WgConfig:
     raw_sections: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)
     ns_name: str | None = None   # active namespace name if namespace exists
     ns_attached: bool = False    # True if a shell is currently attached
+    ns_uptime: str = ""          # human-readable uptime since session was created
 
     @property
     def rel_path(self) -> str:
@@ -70,6 +81,19 @@ class StaleSession:
     """Namespace with no matching config file (truly orphaned)."""
     ns_name: str
     config_path: str | None = None
+
+
+def _format_uptime(created_at: str) -> str:
+    try:
+        secs = int(time.time()) - int(created_at)
+    except (ValueError, TypeError):
+        return ""
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m {secs % 60}s"
+    h, rem = divmod(secs, 3600)
+    return f"{h}h {rem // 60}m"
 
 
 def validate_config(path: Path) -> str | None:
@@ -210,7 +234,8 @@ def find_configs() -> tuple[list[WgConfig], set[str]]:
                     attached = True
                 except (OSError, ValueError):
                     pass
-            configs.append(replace(base, ns_name=ns, ns_attached=attached))
+            uptime = _format_uptime(meta.get("CREATED_AT", ""))
+            configs.append(replace(base, ns_name=ns, ns_attached=attached, ns_uptime=uptime))
         else:
             # Prune ghost tracker (tracker exists but namespace gone or conf mismatch)
             if meta is not None and ns not in live:
@@ -310,8 +335,8 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
     for y in range(TITLE_H, h - HINT_H - STATUS_H - 1):
         try:
             stdscr.addch(y, LIST_W, curses.ACS_VLINE)
-        except curses.error:
-            pass
+        except curses.error as _e:
+            _dbg(f"draw divider y={y}: {_e}")
 
     # ── Detail panel (right column) ───────────────────────────────────
     detail = []
@@ -333,7 +358,9 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
         else:
             detail = _detail_lines(item)
             if item.ns_name:
-                state_line = f"Namespace: {item.ns_name}  [{'attached' if item.ns_attached else 'idle'}]"
+                state = "attached" if item.ns_attached else "idle"
+                uptime = f"  up {item.ns_uptime}" if item.ns_uptime else ""
+                state_line = f"Namespace: {item.ns_name}  [{state}{uptime}]"
                 detail = [state_line, ""] + detail
 
     dx = LIST_W + 1
@@ -356,8 +383,8 @@ def _draw(stdscr, items, selected, list_scroll, detail_scroll, status):
                 stdscr.attroff(curses.A_DIM)
             else:
                 stdscr.addstr(y, dx, text[:DETAIL_W - 1])
-        except curses.error:
-            pass
+        except curses.error as _e:
+            _dbg(f"draw detail dl={i + detail_scroll}: {_e}")
 
     # ── Hint bar & status bar ─────────────────────────────────────────
     hint = " ↑↓/jk/^FB select   gg/G top/bot   ^D/^U detail   Enter launch   dd delete   x del-all-ns   n new   l/e edit   q quit "
